@@ -1,0 +1,13 @@
+{
+  "domain": "abs_ha_player",
+  "name": "ABS HA Player",
+  "codeowners": ["@gthelding"],
+  "config_flow": true,
+  "dependencies": ["media_source"],
+  "documentation": "https://github.com/gthelding/abs-ha-player",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/gthelding/abs-ha-player/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

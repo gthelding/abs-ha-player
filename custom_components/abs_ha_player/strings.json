@@ -1,0 +1,67 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Audiobookshelf",
+        "description": "Enter your Audiobookshelf server URL and your personal Audiobookshelf API key.",
+        "data": {
+          "server_url": "Server URL",
+          "api_key": "API key"
+        }
+      },
+      "libraries": {
+        "title": "Select Libraries and Bound Players",
+        "description": "Choose which audio libraries to expose and which speakers should get dedicated Bound Player entities.",
+        "data": {
+          "enabled_libraries": "Enabled libraries",
+          "bound_speakers": "Bound player speakers"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Audiobookshelf connection",
+        "description": "Update your Audiobookshelf server URL and API key.",
+        "data": {
+          "server_url": "Server URL",
+          "api_key": "API key"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate with Audiobookshelf",
+        "description": "Your Audiobookshelf API key for {username} at {server_url} is no longer valid. Enter a new API key.",
+        "data": {
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the Audiobookshelf server.",
+      "invalid_auth": "Invalid Audiobookshelf API key.",
+      "not_audiobookshelf": "The server responded, but it does not appear to be an Audiobookshelf instance.",
+      "no_audio_libraries": "No accessible audio libraries were found for this listener.",
+      "unknown": "Unexpected error communicating with Audiobookshelf."
+    },
+    "abort": {
+      "already_configured": "This listener is already configured for this Audiobookshelf server.",
+      "reauth_successful": "Reauthentication was successful.",
+      "reconfigure_successful": "Reconfiguration was successful.",
+      "unique_id_mismatch": "The API key belongs to a different Audiobookshelf listener."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "ABS HA Player options",
+        "description": "Select enabled audio libraries and opt-in Bound Player speakers.",
+        "data": {
+          "enabled_libraries": "Enabled libraries",
+          "bound_speakers": "Bound player speakers"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the Audiobookshelf server.",
+      "invalid_auth": "Invalid Audiobookshelf API key.",
+      "unknown": "Unexpected error communicating with Audiobookshelf."
+    }
+  }
+}
