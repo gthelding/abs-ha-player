@@ -1174,6 +1174,7 @@ async def test_unloading_all_entries_cleans_up_stop_listener_and_reload_reattach
     server = fake_abs_router.default_server
     server.set_progress(GREG_API_KEY, "book-dune", current_time=100.0, duration=3600.0)
     await _setup_media_source(hass)
+    assert await async_setup_component(hass, "media_player", {})
 
     baseline_stop_listeners = hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STOP, 0)
     entry = await _setup_listener(hass)

@@ -436,6 +436,20 @@ class FakeAbsServer:
                 },
             )
 
+        if method == "GET" and path.startswith("/api/items/") and path.endswith("/cover"):
+            parts = path.split("/")
+            if len(parts) == 5:
+                item_id = parts[3]
+                if item_id in self.items_by_id:
+                    return AiohttpClientMockResponse(
+                        method,
+                        url,
+                        status=200,
+                        response=f"COVER:{item_id}".encode(),
+                        headers={"Content-Type": "image/jpeg"},
+                    )
+            return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
+
         user = self._authenticate(headers)
         if user is None:
             return AiohttpClientMockResponse(

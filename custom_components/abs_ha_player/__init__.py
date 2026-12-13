@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -14,6 +15,8 @@ from .const import (
 )
 from .models import AbsConfigEntry, AbsRuntimeData
 from .playback import get_playback_coordinator
+
+PLATFORMS: list[Platform] = [Platform.MEDIA_PLAYER]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
@@ -60,14 +63,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
         bound_speakers=bound_speakers,
         coordinator=coordinator,
     )
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
-    coordinator = entry.runtime_data.coordinator
-    await coordinator.async_close_entry_sessions(entry.entry_id)
-    coordinator.unregister_entry(entry.entry_id)
-    return True
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        coordinator = entry.runtime_data.coordinator
+        await coordinator.async_close_entry_sessions(entry.entry_id)
+        coordinator.unregister_entry(entry.entry_id)
+    return unload_ok
 
 
 def get_loaded_entries(hass: HomeAssistant) -> list[AbsConfigEntry]:

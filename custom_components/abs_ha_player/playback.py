@@ -994,6 +994,143 @@ class PlaybackCoordinator:
 
         await self.async_reconcile_to_position(session, remote_position)
 
+    async def async_resume_paused_session(self, speaker_entity_id: str) -> None:
+        session = self._sessions_by_speaker.get(speaker_entity_id)
+        if session is None:
+            return
+        if session.read_only:
+            session.is_paused = False
+            await self.hass.services.async_call(
+                "media_player",
+                "media_play",
+                {ATTR_ENTITY_ID: speaker_entity_id},
+                blocking=True,
+            )
+            return
+
+        now = dt_util.utcnow()
+        speaker_state = self.hass.states.get(speaker_entity_id)
+        local_position = extract_whole_position(
+            speaker_state,
+            session.current_track,
+            session.duration,
+            now=now,
+            extrapolate=False,
+        )
+        if local_position is None:
+            local_position = session.last_valid_local_position
+
+        try:
+            remote_progress = await session.client.async_get_progress(
+                session.library_item_id,
+                session.episode_id,
+            )
+        except AbsAuthError as err:
+            entry = self.hass.config_entries.async_get_entry(session.entry_id)
+            if entry is not None:
+                entry.async_start_reauth(self.hass)
+            raise PlaybackError(str(err)) from err
+        except AbsClientError as err:
+            raise PlaybackError(str(err)) from err
+
+        if self._sessions_by_speaker.get(speaker_entity_id) is not session:
+            return
+
+        if remote_progress is None or remote_progress.is_finished:
+            remote_position = 0.0
+        else:
+            remote_position = remote_progress.current_time
+
+        if (
+            local_position is not None
+            and abs(local_position - remote_position) <= AGREEMENT_TOLERANCE_SECONDS
+        ):
+            session.is_paused = False
+            session.has_observed_position = True
+            session.last_valid_local_position = local_position
+            session.sync_suppressed = False
+            session.last_sync_at = dt_util.utcnow()
+            await self.hass.services.async_call(
+                "media_player",
+                "media_play",
+                {ATTR_ENTITY_ID: speaker_entity_id},
+                blocking=True,
+            )
+            if self._sessions_by_speaker.get(speaker_entity_id) is session:
+                self._start_sync_timer(session)
+                self._notify_session_listeners(speaker_entity_id, session)
+            return
+
+        target_track, intra_offset = select_track_for_position(
+            session.audio_tracks, remote_position
+        )
+        if target_track.index == session.current_track.index:
+            current_state = self.hass.states.get(speaker_entity_id)
+            session.sync_suppressed = True
+            if speaker_supports_seek(current_state):
+                try:
+                    await self.hass.services.async_call(
+                        "media_player",
+                        "media_seek",
+                        {
+                            ATTR_ENTITY_ID: speaker_entity_id,
+                            ATTR_MEDIA_SEEK_POSITION: intra_offset,
+                        },
+                        blocking=True,
+                    )
+                except HomeAssistantError as err:
+                    self._enter_read_only(session, f"media_seek failed: {err}")
+                    session.is_paused = False
+                    await self.hass.services.async_call(
+                        "media_player",
+                        "media_play",
+                        {ATTR_ENTITY_ID: speaker_entity_id},
+                        blocking=True,
+                    )
+                    return
+
+                if self._sessions_by_speaker.get(speaker_entity_id) is not session:
+                    return
+                session.is_paused = False
+                await self.hass.services.async_call(
+                    "media_player",
+                    "media_play",
+                    {ATTR_ENTITY_ID: speaker_entity_id},
+                    blocking=True,
+                )
+                if self._sessions_by_speaker.get(speaker_entity_id) is not session:
+                    return
+                post_now = dt_util.utcnow()
+                post_state = self.hass.states.get(speaker_entity_id)
+                pos = extract_whole_position(
+                    post_state,
+                    session.current_track,
+                    session.duration,
+                    now=post_now,
+                    extrapolate=False,
+                )
+                if pos is not None:
+                    session.has_observed_position = True
+                    session.last_valid_local_position = pos
+                session.sync_suppressed = False
+                session.last_sync_at = post_now
+                self._start_sync_timer(session)
+                self._notify_session_listeners(speaker_entity_id, session)
+                return
+
+            session.pending_seek_offset = intra_offset
+            session.is_paused = False
+            await self.hass.services.async_call(
+                "media_player",
+                "media_play",
+                {ATTR_ENTITY_ID: speaker_entity_id},
+                blocking=True,
+            )
+            return
+
+        session.is_paused = False
+        await self.async_reconcile_to_position(session, remote_position)
+
     async def async_seek(self, speaker_entity_id: str, position: float) -> None:
         session = self._sessions_by_speaker.get(speaker_entity_id)
         if session is None:
@@ -1076,6 +1213,7 @@ class PlaybackCoordinator:
                     session.sync_suppressed = False
                     session.last_sync_at = dt_util.utcnow()
                     self._start_sync_timer(session)
+                    self._notify_session_listeners(session.speaker_entity_id, session)
 
     async def _async_close_empty(self, client: AbsApiClient, session_id: str) -> None:
         try:

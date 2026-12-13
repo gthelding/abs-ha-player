@@ -12,12 +12,17 @@ from homeassistant.components.media_player import (
     ATTR_MEDIA_POSITION,
     ATTR_MEDIA_POSITION_UPDATED_AT,
     ATTR_MEDIA_SEEK_POSITION,
+    ATTR_MEDIA_VOLUME_LEVEL,
+    ATTR_MEDIA_VOLUME_MUTED,
+    DATA_COMPONENT,
+    MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
 )
 from homeassistant.const import ATTR_ENTITY_ID, ATTR_FRIENDLY_NAME, ATTR_SUPPORTED_FEATURES
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 STANDARD_SPEAKER_FEATURES = (
@@ -94,20 +99,33 @@ class FakeSpeaker:
     media_content_type: str | None = None
     media_position: float | None = None
     media_position_updated_at: datetime | None = None
+    volume_level: float | None = 0.5
+    is_volume_muted: bool | None = False
+    supports_volume_step: bool = True
     play_media_calls: list[dict[str, Any]] = field(default_factory=list)
     seek_calls: list[float] = field(default_factory=list)
     pause_calls: int = 0
     stop_calls: int = 0
     play_calls: int = 0
+    volume_set_calls: list[float] = field(default_factory=list)
+    volume_up_calls: int = 0
+    volume_down_calls: int = 0
+    volume_mute_calls: list[bool] = field(default_factory=list)
+    service_log: list[tuple[str, Any, str]] = field(default_factory=list)
+    _entity: FakeSpeakerEntity | None = field(default=None, repr=False)
 
     def _current_features(self) -> int:
         if self.talkback:
             return int(TALKBACK_SPEAKER_FEATURES)
-        if self.unseekable:
-            return int(UNSEEKABLE_SPEAKER_FEATURES)
-        if self.chromecast_late_seek and self.state != MediaPlayerState.PLAYING:
-            return int(UNSEEKABLE_SPEAKER_FEATURES)
-        return int(STANDARD_SPEAKER_FEATURES)
+        if self.unseekable or (
+            self.chromecast_late_seek and self.state != MediaPlayerState.PLAYING
+        ):
+            base = int(UNSEEKABLE_SPEAKER_FEATURES)
+        else:
+            base = int(STANDARD_SPEAKER_FEATURES)
+        if self.supports_volume_step:
+            base |= int(MediaPlayerEntityFeature.VOLUME_STEP)
+        return base
 
     def current_extrapolated_position(self) -> float | None:
         if self.omit_position or self.media_position is None:
@@ -118,10 +136,17 @@ class FakeSpeaker:
         return self.media_position
 
     def write_state(self) -> None:
+        if self._entity is not None:
+            self._entity.sync_from_speaker()
+            return
         attrs: dict[str, Any] = {
             ATTR_FRIENDLY_NAME: self.friendly_name,
             ATTR_SUPPORTED_FEATURES: self._current_features(),
         }
+        if self.volume_level is not None:
+            attrs[ATTR_MEDIA_VOLUME_LEVEL] = self.volume_level
+        if self.is_volume_muted is not None:
+            attrs[ATTR_MEDIA_VOLUME_MUTED] = self.is_volume_muted
         if self.media_content_id is not None:
             attrs[ATTR_MEDIA_CONTENT_ID] = self.media_content_id
         if self.media_content_type is not None:
@@ -156,6 +181,7 @@ class FakeSpeaker:
             resolved_id = play_media.url
             resolved_type = play_media.mime_type
 
+        self.service_log.append(("play_media", resolved_id, self.state))
         self.play_media_calls.append(
             {
                 "media_content_id": resolved_id,
@@ -181,6 +207,7 @@ class FakeSpeaker:
         self.write_state()
 
     def handle_seek(self, position: float) -> None:
+        self.service_log.append(("media_seek", position, self.state))
         self.seek_calls.append(position)
         if not self.omit_position:
             self.media_position = position
@@ -188,6 +215,7 @@ class FakeSpeaker:
         self.write_state()
 
     def handle_pause(self) -> None:
+        self.service_log.append(("media_pause", None, self.state))
         self.pause_calls += 1
         self.pause()
 
@@ -200,6 +228,7 @@ class FakeSpeaker:
         self.write_state()
 
     def handle_play(self) -> None:
+        self.service_log.append(("media_play", None, self.state))
         self.play_calls += 1
         self.direct_unpause()
 
@@ -210,8 +239,35 @@ class FakeSpeaker:
         self.write_state()
 
     def handle_stop(self) -> None:
+        self.service_log.append(("media_stop", None, self.state))
         self.stop_calls += 1
         self.stop()
+
+    def handle_volume_set(self, volume: float) -> None:
+        self.service_log.append(("volume_set", volume, self.state))
+        self.volume_set_calls.append(volume)
+        self.volume_level = max(0.0, min(1.0, volume))
+        self.write_state()
+
+    def handle_volume_up(self) -> None:
+        self.service_log.append(("volume_up", None, self.state))
+        self.volume_up_calls += 1
+        base = self.volume_level if self.volume_level is not None else 0.0
+        self.volume_level = round(min(1.0, base + 0.1), 2)
+        self.write_state()
+
+    def handle_volume_down(self) -> None:
+        self.service_log.append(("volume_down", None, self.state))
+        self.volume_down_calls += 1
+        base = self.volume_level if self.volume_level is not None else 0.0
+        self.volume_level = round(max(0.0, base - 0.1), 2)
+        self.write_state()
+
+    def handle_volume_mute(self, mute: bool) -> None:
+        self.service_log.append(("volume_mute", mute, self.state))
+        self.volume_mute_calls.append(mute)
+        self.is_volume_muted = mute
+        self.write_state()
 
     def stop(self, *, target_state: str = MediaPlayerState.IDLE) -> None:
         self.state = target_state
@@ -244,6 +300,81 @@ class FakeSpeaker:
             self.media_position = media_position
             self.media_position_updated_at = dt_util.utcnow()
         self.write_state()
+
+
+class FakeSpeakerEntity(MediaPlayerEntity):
+    _attr_should_poll = False
+
+    def __init__(self, speaker: FakeSpeaker) -> None:
+        self._speaker = speaker
+        self.entity_id = speaker.entity_id
+        self._attr_name = speaker.friendly_name
+        self._apply_attributes()
+
+    def _apply_attributes(self) -> None:
+        speaker = self._speaker
+        self._attr_state = MediaPlayerState(speaker.state)
+        self._attr_supported_features = MediaPlayerEntityFeature(speaker._current_features())
+        self._attr_volume_level = speaker.volume_level
+        self._attr_is_volume_muted = speaker.is_volume_muted
+        self._attr_media_content_id = speaker.media_content_id
+        self._attr_media_content_type = speaker.media_content_type
+        if speaker.state in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
+            self._attr_media_duration = speaker.track_duration
+            if not speaker.omit_position and speaker.media_position is not None:
+                self._attr_media_position = speaker.media_position
+                self._attr_media_position_updated_at = speaker.media_position_updated_at
+            else:
+                self._attr_media_position = None
+                self._attr_media_position_updated_at = None
+        elif speaker.zero_position_on_stop and not speaker.omit_position:
+            self._attr_media_duration = None
+            self._attr_media_position = 0.0
+            self._attr_media_position_updated_at = dt_util.utcnow()
+        elif (
+            not speaker.omit_position_on_stop
+            and not speaker.omit_position
+            and speaker.media_position is not None
+        ):
+            self._attr_media_duration = None
+            self._attr_media_position = speaker.media_position
+            self._attr_media_position_updated_at = speaker.media_position_updated_at
+        else:
+            self._attr_media_duration = None
+            self._attr_media_position = None
+            self._attr_media_position_updated_at = None
+
+    def sync_from_speaker(self) -> None:
+        self._apply_attributes()
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+    async def async_play_media(self, media_type: str, media_id: str, **kwargs: Any) -> None:
+        await self._speaker.handle_play_media(media_id, media_type)
+
+    async def async_media_seek(self, position: float) -> None:
+        self._speaker.handle_seek(position)
+
+    async def async_media_pause(self) -> None:
+        self._speaker.handle_pause()
+
+    async def async_media_play(self) -> None:
+        self._speaker.handle_play()
+
+    async def async_media_stop(self) -> None:
+        self._speaker.handle_stop()
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        self._speaker.handle_volume_set(volume)
+
+    async def async_volume_up(self) -> None:
+        self._speaker.handle_volume_up()
+
+    async def async_volume_down(self) -> None:
+        self._speaker.handle_volume_down()
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        self._speaker.handle_volume_mute(mute)
 
 
 class FakeSpeakerHub:
@@ -321,4 +452,46 @@ class FakeSpeakerHub:
         )
         self.speakers[entity_id] = speaker
         speaker.write_state()
+        return speaker
+
+    async def async_add_speaker(
+        self,
+        entity_id: str,
+        *,
+        friendly_name: str,
+        chromecast_late_seek: bool = False,
+        unseekable: bool = False,
+        omit_position: bool = False,
+        omit_position_on_stop: bool = True,
+        zero_position_on_stop: bool = False,
+        talkback: bool = False,
+        auto_play: bool = True,
+        track_duration: float = 3600.0,
+        volume_level: float | None = 0.5,
+        is_volume_muted: bool | None = False,
+        supports_volume_step: bool = True,
+    ) -> FakeSpeaker:
+        if DATA_COMPONENT not in self.hass.data:
+            assert await async_setup_component(self.hass, "media_player", {})
+        speaker = FakeSpeaker(
+            hass=self.hass,
+            entity_id=entity_id,
+            friendly_name=friendly_name,
+            chromecast_late_seek=chromecast_late_seek,
+            unseekable=unseekable,
+            omit_position=omit_position,
+            omit_position_on_stop=omit_position_on_stop,
+            zero_position_on_stop=zero_position_on_stop,
+            talkback=talkback,
+            auto_play=auto_play,
+            track_duration=track_duration,
+            volume_level=volume_level,
+            is_volume_muted=is_volume_muted,
+            supports_volume_step=supports_volume_step,
+        )
+        entity = FakeSpeakerEntity(speaker)
+        speaker._entity = entity
+        self.speakers[entity_id] = speaker
+        component = self.hass.data[DATA_COMPONENT]
+        await component.async_add_entities([entity])
         return speaker
