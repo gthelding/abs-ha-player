@@ -59,7 +59,7 @@ STOPPED_STATES = frozenset(
     {
         MediaPlayerState.IDLE,
         MediaPlayerState.OFF,
-        MediaPlayerState.STANDBY,
+        "standby",
     }
 )
 
