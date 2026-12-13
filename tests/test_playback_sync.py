@@ -64,7 +64,7 @@ def _seed_sample_media(fake_abs_router: FakeAbsRouter) -> None:
             id="book-dune",
             library_id="lib-audiobooks",
             title="Dune",
-            author="Frank Herbert",
+            author_name="Frank Herbert",
             media_type="book",
             tracks=[
                 FakeAbsTrack(
@@ -90,9 +90,9 @@ def _seed_sample_media(fake_abs_router: FakeAbsRouter) -> None:
                 ),
             ],
             chapters=[
-                FakeAbsChapter(id=0, start=0.0, end=600.0, title="Chapter 1"),
-                FakeAbsChapter(id=1, start=600.0, end=1500.0, title="Chapter 2"),
-                FakeAbsChapter(id=2, start=1500.0, end=3600.0, title="Chapter 3"),
+                FakeAbsChapter(title="Chapter 1", start=0.0, end=600.0),
+                FakeAbsChapter(title="Chapter 2", start=600.0, end=1500.0),
+                FakeAbsChapter(title="Chapter 3", start=1500.0, end=3600.0),
             ],
         )
     )
@@ -101,7 +101,7 @@ def _seed_sample_media(fake_abs_router: FakeAbsRouter) -> None:
             id="pod-history",
             library_id="lib-podcasts",
             title="Revolutions",
-            author="Mike Duncan",
+            author_name="Mike Duncan",
             media_type="podcast",
             episodes=[
                 FakeAbsEpisode(

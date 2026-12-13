@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,36 +45,20 @@ class FakeAbsTrack:
 
 @dataclass
 class FakeAbsChapter:
-    id: int
+    title: str
     start: float
     end: float
-    title: str
 
 
 @dataclass
 class FakeAbsEpisode:
     id: str
     title: str
-    duration: float
     published_at: int = 1700000000000
+    duration: float = 1800.0
+    added_at: int | None = None
     mime_type: str = "audio/mpeg"
     chapters: list[FakeAbsChapter] = field(default_factory=list)
-
-
-@dataclass
-class FakeAbsItem:
-    id: str
-    library_id: str
-    title: str
-    media_type: str = "book"
-    author: str = "Author Name"
-    tracks: list[FakeAbsTrack] = field(default_factory=list)
-    chapters: list[FakeAbsChapter] = field(default_factory=list)
-    episodes: list[FakeAbsEpisode] = field(default_factory=list)
-
-    @property
-    def duration(self) -> float:
-        return sum(track.duration for track in self.tracks)
 
 
 @dataclass
@@ -93,12 +79,187 @@ class FakeAbsSession:
 
 
 @dataclass
+class FakeAbsItem:
+    id: str
+    library_id: str
+    title: str
+    media_type: str = "book"
+    title_ignore_prefix: str = ""
+    author_id: str = ""
+    author_name: str = ""
+    series_id: str = ""
+    series_name: str = ""
+    series_sequence: str = ""
+    duration: float = 3600.0
+    num_audio_files: int = 1
+    tracks: list[FakeAbsTrack] = field(default_factory=list)
+    chapters: list[FakeAbsChapter] = field(default_factory=list)
+    episodes: list[FakeAbsEpisode] = field(default_factory=list)
+    in_progress: bool = False
+    progress_last_update: int = 0
+    recent_episode_id: str | None = None
+    ebook_format: str | None = None
+
+    def effective_tracks(self) -> list[FakeAbsTrack]:
+        if self.tracks:
+            return list(self.tracks)
+        if self.num_audio_files <= 0 or self.duration <= 0:
+            return []
+        per_track = self.duration / self.num_audio_files
+        return [
+            FakeAbsTrack(
+                index=idx + 1,
+                start_offset=idx * per_track,
+                duration=per_track,
+                title=f"Track {idx + 1}",
+                mime_type="audio/mpeg",
+            )
+            for idx in range(self.num_audio_files)
+        ]
+
+    def effective_duration(self) -> float:
+        if self.tracks:
+            return sum(track.duration for track in self.tracks)
+        return self.duration
+
+    def to_minified_json(self) -> dict[str, Any]:
+        if self.media_type == "podcast":
+            return {
+                "id": self.id,
+                "libraryId": self.library_id,
+                "mediaType": "podcast",
+                "media": {
+                    "id": f"pod-{self.id}",
+                    "metadata": {
+                        "title": self.title,
+                        "author": self.author_name,
+                    },
+                    "coverPath": f"/covers/{self.id}.jpg",
+                    "numEpisodes": len(self.episodes),
+                },
+            }
+        metadata: dict[str, Any] = {
+            "title": self.title,
+            "titleIgnorePrefix": self.title_ignore_prefix or self.title,
+            "authorName": self.author_name,
+        }
+        if self.series_name:
+            metadata["seriesName"] = (
+                f"{self.series_name} #{self.series_sequence}"
+                if self.series_sequence
+                else self.series_name
+            )
+        track_count = len(self.tracks) if self.tracks else self.num_audio_files
+        return {
+            "id": self.id,
+            "libraryId": self.library_id,
+            "mediaType": "book",
+            "media": {
+                "id": f"book-{self.id}",
+                "metadata": metadata,
+                "coverPath": f"/covers/{self.id}.jpg",
+                "numTracks": track_count,
+                "numAudioFiles": track_count,
+                "numChapters": len(self.chapters),
+                "duration": self.effective_duration(),
+                "ebookFormat": self.ebook_format,
+            },
+        }
+
+    def to_expanded_json(self) -> dict[str, Any]:
+        if self.media_type == "podcast":
+            return {
+                "id": self.id,
+                "libraryId": self.library_id,
+                "mediaType": "podcast",
+                "media": {
+                    "id": f"pod-{self.id}",
+                    "metadata": {
+                        "title": self.title,
+                        "author": self.author_name,
+                    },
+                    "coverPath": f"/covers/{self.id}.jpg",
+                    "episodes": [
+                        {
+                            "id": ep.id,
+                            "libraryItemId": self.id,
+                            "title": ep.title,
+                            "publishedAt": ep.published_at,
+                            "addedAt": ep.added_at if ep.added_at is not None else ep.published_at,
+                            "duration": ep.duration,
+                            "audioFile": {
+                                "mimeType": ep.mime_type,
+                                "duration": ep.duration,
+                            },
+                            "audioTrack": {
+                                "index": 1,
+                                "startOffset": 0.0,
+                                "duration": ep.duration,
+                                "mimeType": ep.mime_type,
+                            },
+                            "chapters": [],
+                        }
+                        for ep in self.episodes
+                    ],
+                },
+            }
+
+        resolved_tracks = self.effective_tracks()
+        audio_files = [
+            {
+                "index": track.index,
+                "duration": track.duration,
+                "mimeType": track.mime_type,
+            }
+            for track in resolved_tracks
+        ]
+        tracks = [
+            {
+                "index": track.index,
+                "startOffset": track.start_offset,
+                "duration": track.duration,
+                "title": track.title,
+                "mimeType": track.mime_type,
+            }
+            for track in resolved_tracks
+        ]
+        return {
+            "id": self.id,
+            "libraryId": self.library_id,
+            "mediaType": "book",
+            "media": {
+                "id": f"book-{self.id}",
+                "metadata": {
+                    "title": self.title,
+                    "titleIgnorePrefix": self.title_ignore_prefix or self.title,
+                    "authorName": self.author_name,
+                },
+                "coverPath": f"/covers/{self.id}.jpg",
+                "duration": self.effective_duration(),
+                "audioFiles": audio_files,
+                "tracks": tracks,
+                "chapters": [
+                    {
+                        "id": idx,
+                        "start": chapter.start,
+                        "end": chapter.end,
+                        "title": chapter.title,
+                    }
+                    for idx, chapter in enumerate(self.chapters)
+                ],
+                "ebookFormat": self.ebook_format,
+            },
+        }
+
+
+@dataclass
 class FakeAbsUser:
     user_id: str
     username: str
     api_key: str
     user_type: str = "user"
     libraries: list[FakeAbsLibrary] = field(default_factory=list)
+    items: list[FakeAbsItem] = field(default_factory=list)
     media_progress: list[dict[str, Any]] = field(default_factory=list)
     progress_entries: dict[tuple[str, str | None], list[dict[str, Any]]] = field(
         default_factory=dict
@@ -123,6 +284,8 @@ class FakeAbsServer:
         self.auth_error_status = 401
         self.text_plain_json = False
         self.omit_inline_stats = False
+        self.paginated_authors = False
+        self.max_page_size: int | None = None
         self.status_overrides: dict[str, int] = {}
         self.users_by_key: dict[str, FakeAbsUser] = {}
         self.items_by_id: dict[str, FakeAbsItem] = {}
@@ -293,6 +456,39 @@ class FakeAbsServer:
                 },
             )
 
+        if method == "GET" and path == "/api/me/items-in-progress":
+            in_progress_items = sorted(
+                (item for item in user.items if item.in_progress),
+                key=lambda item: item.progress_last_update,
+                reverse=True,
+            )
+            limit_raw = url.query.get("limit")
+            if limit_raw is not None:
+                in_progress_items = in_progress_items[: int(limit_raw)]
+            payload_items: list[dict[str, Any]] = []
+            for item in in_progress_items:
+                entry = item.to_minified_json()
+                entry["progressLastUpdate"] = item.progress_last_update
+                if item.media_type == "podcast" and item.recent_episode_id:
+                    episode = next(
+                        (ep for ep in item.episodes if ep.id == item.recent_episode_id),
+                        None,
+                    )
+                    if episode is not None:
+                        entry["recentEpisode"] = {
+                            "id": episode.id,
+                            "libraryItemId": item.id,
+                            "title": episode.title,
+                            "duration": episode.duration,
+                            "publishedAt": episode.published_at,
+                            "audioFile": {
+                                "mimeType": episode.mime_type,
+                                "duration": episode.duration,
+                            },
+                        }
+                payload_items.append(entry)
+            return self._json_response(method, url, {"libraryItems": payload_items})
+
         if method == "GET" and path == "/api/libraries":
             include_stats = "stats" in url.query.get("include", "").split(",")
             libraries_payload = []
@@ -378,7 +574,9 @@ class FakeAbsServer:
             if len(parts) >= 5 and parts[4] == "play":
                 item_id = parts[3]
                 episode_id = parts[5] if len(parts) >= 6 else None
-                item = self.items_by_id.get(item_id)
+                item = self.items_by_id.get(item_id) or next(
+                    (entry for entry in user.items if entry.id == item_id), None
+                )
                 if item is None:
                     return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
 
@@ -401,11 +599,11 @@ class FakeAbsServer:
                     display_title = episode.title
                     display_author = item.title
                 else:
-                    tracks = list(item.tracks)
+                    tracks = item.effective_tracks()
                     chapters = list(item.chapters)
-                    duration = item.duration
+                    duration = item.effective_duration()
                     display_title = item.title
-                    display_author = item.author
+                    display_author = item.author_name
 
                 existing_progress = self.get_progress(user.api_key, item_id, episode_id)
                 current_time = float(existing_progress["currentTime"]) if existing_progress else 0.0
@@ -454,12 +652,12 @@ class FakeAbsServer:
                         "currentTime": session.current_time,
                         "chapters": [
                             {
-                                "id": chapter.id,
+                                "id": idx,
                                 "start": chapter.start,
                                 "end": chapter.end,
                                 "title": chapter.title,
                             }
-                            for chapter in session.chapters
+                            for idx, chapter in enumerate(session.chapters)
                         ],
                         "audioTracks": [
                             {
@@ -538,6 +736,162 @@ class FakeAbsServer:
             return AiohttpClientMockResponse(
                 method, url, status=200, text="OK", headers={"Content-Type": "text/plain"}
             )
+
+        if method == "GET" and path.startswith("/api/libraries/") and path.endswith("/items"):
+            parts = path.split("/")
+            lib_id = parts[3]
+            lib = next((entry for entry in user.libraries if entry.id == lib_id), None)
+            if lib is None:
+                return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
+
+            items = [item for item in user.items if item.library_id == lib_id]
+            filter_raw = url.query.get("filter")
+            if filter_raw and "." in filter_raw:
+                group, encoded_value = filter_raw.split(".", 1)
+                decoded = base64.b64decode(urllib.parse.unquote(encoded_value)).decode("utf-8")
+                if group == "progress" and decoded == "in-progress":
+                    items = [item for item in items if item.in_progress]
+                elif group == "series":
+                    items = [item for item in items if item.series_id == decoded]
+                elif group == "authors":
+                    items = [item for item in items if item.author_id == decoded]
+
+            sort_field = url.query.get("sort")
+            desc = url.query.get("desc") == "1"
+            if sort_field == "media.metadata.title":
+                items.sort(
+                    key=lambda item: (item.title_ignore_prefix or item.title).casefold(),
+                    reverse=desc,
+                )
+
+            total = len(items)
+            limit = int(url.query.get("limit", "0"))
+            if self.max_page_size is not None and (limit == 0 or limit > self.max_page_size):
+                limit = self.max_page_size
+            page = int(url.query.get("page", "0"))
+            if limit > 0:
+                start = page * limit
+                page_items = items[start : start + limit]
+            else:
+                page_items = items
+
+            return self._json_response(
+                method,
+                url,
+                {
+                    "results": [item.to_minified_json() for item in page_items],
+                    "total": total,
+                    "limit": limit,
+                    "page": page,
+                    "mediaType": lib.media_type,
+                },
+            )
+
+        if method == "GET" and path.startswith("/api/libraries/") and path.endswith("/series"):
+            parts = path.split("/")
+            lib_id = parts[3]
+            lib = next((entry for entry in user.libraries if entry.id == lib_id), None)
+            if lib is None:
+                return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
+
+            grouped: dict[str, tuple[str, list[FakeAbsItem]]] = {}
+            for item in user.items:
+                if item.library_id != lib_id or not item.series_id:
+                    continue
+                if item.series_id not in grouped:
+                    grouped[item.series_id] = (item.series_name or item.series_id, [])
+                grouped[item.series_id][1].append(item)
+
+            def _seq_sort_key(book: FakeAbsItem) -> tuple[int, float, str]:
+                try:
+                    return (0, float(book.series_sequence), book.title.casefold())
+                except ValueError:
+                    return (1, 0.0, book.series_sequence.casefold())
+
+            series_list: list[dict[str, Any]] = []
+            for series_id, (series_name, books) in sorted(
+                grouped.items(), key=lambda pair: pair[1][0].casefold()
+            ):
+                ordered_books = sorted(books, key=_seq_sort_key)
+                series_list.append(
+                    {
+                        "id": series_id,
+                        "name": series_name,
+                        "books": [book.to_minified_json() for book in ordered_books],
+                        "totalDuration": sum(book.duration for book in ordered_books),
+                    }
+                )
+
+            total = len(series_list)
+            limit = int(url.query.get("limit", "0"))
+            if self.max_page_size is not None and (limit == 0 or limit > self.max_page_size):
+                limit = self.max_page_size
+            page = int(url.query.get("page", "0"))
+            page_series = (
+                series_list[page * limit : (page + 1) * limit] if limit > 0 else series_list
+            )
+            return self._json_response(
+                method,
+                url,
+                {
+                    "results": page_series,
+                    "total": total,
+                    "limit": limit,
+                    "page": page,
+                },
+            )
+
+        if method == "GET" and path.startswith("/api/libraries/") and path.endswith("/authors"):
+            parts = path.split("/")
+            lib_id = parts[3]
+            lib = next((entry for entry in user.libraries if entry.id == lib_id), None)
+            if lib is None:
+                return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
+
+            counts: dict[str, tuple[str, int]] = {}
+            for item in user.items:
+                if item.library_id != lib_id or not item.author_id:
+                    continue
+                name, count = counts.get(item.author_id, (item.author_name or item.author_id, 0))
+                counts[item.author_id] = (name, count + 1)
+
+            authors_list = [
+                {"id": author_id, "name": name, "numBooks": count}
+                for author_id, (name, count) in sorted(
+                    counts.items(), key=lambda pair: pair[1][0].casefold()
+                )
+            ]
+
+            if not self.paginated_authors:
+                return self._json_response(method, url, {"authors": authors_list})
+
+            total = len(authors_list)
+            limit = int(url.query.get("limit", "0"))
+            if self.max_page_size is not None and (limit == 0 or limit > self.max_page_size):
+                limit = self.max_page_size
+            page = int(url.query.get("page", "0"))
+            page_authors = (
+                authors_list[page * limit : (page + 1) * limit] if limit > 0 else authors_list
+            )
+            return self._json_response(
+                method,
+                url,
+                {
+                    "results": page_authors,
+                    "total": total,
+                    "limit": limit,
+                    "page": page,
+                },
+            )
+
+        if method == "GET" and path.startswith("/api/items/"):
+            parts = path.split("/")
+            if len(parts) == 4:
+                item_id = parts[3]
+                item = next((entry for entry in user.items if entry.id == item_id), None)
+                if item is None:
+                    return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
+                return self._json_response(method, url, item.to_expanded_json())
 
         return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
 
