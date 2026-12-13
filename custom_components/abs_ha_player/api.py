@@ -5,8 +5,16 @@ from typing import Any
 
 import aiohttp
 
-from .const import normalize_server_url
-from .models import AbsLibrary, AbsListenerIdentity, AbsServerStatus
+from .const import CLIENT_VERSION, NAME, SUPPORTED_MIME_TYPES, normalize_server_url
+from .models import (
+    AbsAudioTrack,
+    AbsChapter,
+    AbsLibrary,
+    AbsListenerIdentity,
+    AbsPlaybackSessionData,
+    AbsProgress,
+    AbsServerStatus,
+)
 
 DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
@@ -25,8 +33,63 @@ class AbsAuthError(AbsClientError):
     pass
 
 
+class AbsNotFoundError(AbsClientError):
+    pass
+
+
 class AbsNotAudiobookshelfError(AbsClientError):
     pass
+
+
+def _parse_progress_entry(
+    raw: dict[str, Any], *, item_id: str, episode_id: str | None
+) -> AbsProgress:
+    raw_episode = raw.get("episodeId")
+    resolved_episode = str(raw_episode) if raw_episode else episode_id
+    return AbsProgress(
+        library_item_id=str(raw.get("libraryItemId") or item_id),
+        episode_id=resolved_episode,
+        current_time=float(raw.get("currentTime") or 0.0),
+        duration=float(raw.get("duration") or 0.0),
+        progress=float(raw.get("progress") or 0.0),
+        is_finished=bool(raw.get("isFinished", False)),
+        last_update=int(raw.get("lastUpdate") or 0),
+    )
+
+
+def resolve_latest_progress(
+    payload: Any, *, item_id: str, episode_id: str | None = None
+) -> AbsProgress | None:
+    entries: list[dict[str, Any]] | None = None
+    if isinstance(payload, list):
+        entries = [entry for entry in payload if isinstance(entry, dict)]
+    elif isinstance(payload, dict):
+        for key in ("mediaProgress", "entries", "results"):
+            nested = payload.get(key)
+            if isinstance(nested, list):
+                entries = [entry for entry in nested if isinstance(entry, dict)]
+                break
+        if entries is None:
+            return _parse_progress_entry(payload, item_id=item_id, episode_id=episode_id)
+    else:
+        return None
+
+    matched: list[dict[str, Any]] = []
+    for entry in entries:
+        entry_item = entry.get("libraryItemId")
+        if entry_item is not None and str(entry_item) != item_id:
+            continue
+        entry_episode = entry.get("episodeId") or None
+        if episode_id is None and entry_episode is not None:
+            continue
+        if episode_id is not None and str(entry_episode) != episode_id:
+            continue
+        matched.append(entry)
+
+    if not matched:
+        return None
+    latest = max(matched, key=lambda entry: int(entry.get("lastUpdate") or 0))
+    return _parse_progress_entry(latest, item_id=item_id, episode_id=episode_id)
 
 
 def _is_audio_library(media_type: str, stats: dict[str, Any]) -> bool:
@@ -57,6 +120,9 @@ class AbsApiClient:
     def cover_url(self, item_id: str) -> str:
         return f"{self._base_url}/api/items/{item_id}/cover"
 
+    def stream_url(self, session_id: str, track_index: int) -> str:
+        return f"{self._base_url}/public/session/{session_id}/track/{track_index}"
+
     async def _request(
         self,
         method: str,
@@ -84,6 +150,11 @@ class AbsApiClient:
                     raise AbsAuthError(
                         f"Audiobookshelf rejected credentials with HTTP {resp.status}",
                         status=resp.status,
+                    )
+                if resp.status == 404:
+                    raise AbsNotFoundError(
+                        f"Audiobookshelf returned HTTP 404 for {method} {path}",
+                        status=404,
                     )
                 if resp.status >= 400:
                     raise AbsClientError(
@@ -185,3 +256,174 @@ class AbsApiClient:
                 )
             )
         return libraries
+
+    async def async_get_progress(
+        self, item_id: str, episode_id: str | None = None
+    ) -> AbsProgress | None:
+        path = (
+            f"/api/me/progress/{item_id}/{episode_id}"
+            if episode_id
+            else f"/api/me/progress/{item_id}"
+        )
+        try:
+            payload = await self._request("GET", path)
+        except AbsNotFoundError:
+            return None
+        return resolve_latest_progress(payload, item_id=item_id, episode_id=episode_id)
+
+    async def async_start_playback_session(
+        self,
+        item_id: str,
+        *,
+        episode_id: str | None = None,
+        device_id: str = "abs-ha-player",
+        media_player: str = "home-assistant",
+    ) -> AbsPlaybackSessionData:
+        path = (
+            f"/api/items/{item_id}/play/{episode_id}"
+            if episode_id
+            else f"/api/items/{item_id}/play"
+        )
+        payload = await self._request_json_dict(
+            "POST",
+            path,
+            json_body={
+                "deviceInfo": {
+                    "clientName": NAME,
+                    "clientVersion": CLIENT_VERSION,
+                    "deviceId": device_id,
+                },
+                "mediaPlayer": media_player,
+                "forceDirectPlay": True,
+                "supportedMimeTypes": list(SUPPORTED_MIME_TYPES),
+            },
+        )
+        session_id = str(payload.get("id") or "")
+        if not session_id:
+            raise AbsClientError("Audiobookshelf playback session response missing id")
+
+        raw_tracks = payload.get("audioTracks")
+        if not isinstance(raw_tracks, list) or not raw_tracks:
+            raise AbsClientError("Audiobookshelf playback session response missing audioTracks")
+
+        tracks: list[AbsAudioTrack] = []
+        running_offset = 0.0
+        for idx, raw_track in enumerate(raw_tracks, start=1):
+            if not isinstance(raw_track, dict):
+                continue
+            track_index = int(raw_track.get("index") or idx)
+            track_duration = float(raw_track.get("duration") or 0.0)
+            start_offset = float(
+                raw_track["startOffset"]
+                if raw_track.get("startOffset") is not None
+                else running_offset
+            )
+            running_offset = start_offset + track_duration
+            tracks.append(
+                AbsAudioTrack(
+                    index=track_index,
+                    start_offset=start_offset,
+                    duration=track_duration,
+                    title=str(raw_track.get("title") or f"Track {track_index}"),
+                    mime_type=str(raw_track.get("mimeType") or "audio/mpeg"),
+                    content_url=str(raw_track.get("contentUrl") or ""),
+                )
+            )
+
+        if not tracks:
+            raise AbsClientError(
+                "Audiobookshelf playback session response had no valid audioTracks"
+            )
+
+        raw_chapters = payload.get("chapters")
+        chapters: list[AbsChapter] = []
+        if isinstance(raw_chapters, list):
+            for idx, raw_chapter in enumerate(raw_chapters):
+                if not isinstance(raw_chapter, dict):
+                    continue
+                chapters.append(
+                    AbsChapter(
+                        id=int(raw_chapter.get("id") if raw_chapter.get("id") is not None else idx),
+                        start=float(raw_chapter.get("start") or 0.0),
+                        end=float(raw_chapter.get("end") or 0.0),
+                        title=str(raw_chapter.get("title") or f"Chapter {idx + 1}"),
+                    )
+                )
+
+        duration = float(payload.get("duration") or 0.0)
+        if duration <= 0.0:
+            duration = sum(track.duration for track in tracks)
+
+        return AbsPlaybackSessionData(
+            session_id=session_id,
+            library_item_id=str(payload.get("libraryItemId") or item_id),
+            episode_id=str(payload["episodeId"]) if payload.get("episodeId") else episode_id,
+            media_type=str(payload.get("mediaType") or "book"),
+            display_title=str(payload.get("displayTitle") or ""),
+            display_author=str(payload.get("displayAuthor") or ""),
+            duration=duration,
+            current_time=float(payload.get("currentTime") or 0.0),
+            audio_tracks=tuple(tracks),
+            chapters=tuple(chapters),
+        )
+
+    async def async_sync_session(
+        self,
+        session_id: str,
+        *,
+        current_time: float,
+        time_listened: float,
+        duration: float,
+    ) -> None:
+        await self._request(
+            "POST",
+            f"/api/session/{session_id}/sync",
+            json_body={
+                "currentTime": max(0.0, current_time),
+                "timeListened": max(0.0, time_listened),
+                "duration": max(0.0, duration),
+            },
+        )
+
+    async def async_close_session(
+        self,
+        session_id: str,
+        *,
+        current_time: float | None = None,
+        time_listened: float | None = None,
+        duration: float | None = None,
+    ) -> None:
+        body: dict[str, Any]
+        if current_time is None:
+            body = {}
+        else:
+            body = {
+                "currentTime": max(0.0, current_time),
+                "timeListened": max(0.0, time_listened or 0.0),
+                "duration": max(0.0, duration or 0.0),
+            }
+        await self._request("POST", f"/api/session/{session_id}/close", json_body=body)
+
+    async def async_patch_progress(
+        self,
+        item_id: str,
+        *,
+        current_time: float,
+        duration: float,
+        is_finished: bool = False,
+        episode_id: str | None = None,
+    ) -> None:
+        path = (
+            f"/api/me/progress/{item_id}/{episode_id}"
+            if episode_id
+            else f"/api/me/progress/{item_id}"
+        )
+        await self._request(
+            "PATCH",
+            path,
+            json_body={
+                "currentTime": max(0.0, current_time),
+                "duration": max(0.0, duration),
+                "isFinished": is_finished,
+            },
+        )

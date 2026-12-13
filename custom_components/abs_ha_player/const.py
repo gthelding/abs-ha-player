@@ -5,6 +5,8 @@ from yarl import URL
 
 DOMAIN = "abs_ha_player"
 NAME = "ABS HA Player"
+CLIENT_VERSION = "0.1.0"
+DATA_COORDINATOR = "coordinator"
 
 CONF_SERVER_URL = "server_url"
 CONF_API_KEY = "api_key"
@@ -14,6 +16,18 @@ CONF_ENABLED_LIBRARIES = "enabled_libraries"
 CONF_BOUND_SPEAKERS = "bound_speakers"
 
 REQUIRED_SPEAKER_FEATURES = MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.PAUSE
+
+AGREEMENT_TOLERANCE_SECONDS = 5.0
+SYNC_INTERVAL_SECONDS = 20
+SEEK_THRESHOLD_SECONDS = 1.0
+SUPPORTED_MIME_TYPES = (
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/flac",
+    "audio/ogg",
+    "audio/aac",
+    "audio/opus",
+)
 
 
 def normalize_server_url(server_url: str) -> str:

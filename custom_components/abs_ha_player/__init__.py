@@ -13,6 +13,7 @@ from .const import (
     DOMAIN,
 )
 from .models import AbsConfigEntry, AbsRuntimeData
+from .playback import get_playback_coordinator
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
@@ -46,6 +47,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
         entry.options.get(CONF_BOUND_SPEAKERS, entry.data.get(CONF_BOUND_SPEAKERS, ()))
     )
 
+    coordinator = get_playback_coordinator(hass)
     entry.runtime_data = AbsRuntimeData(
         entry_id=entry.entry_id,
         server_url=client.base_url,
@@ -55,11 +57,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
         enabled_library_ids=enabled_ids,
         libraries=enabled_libraries,
         bound_speakers=bound_speakers,
+        coordinator=coordinator,
     )
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
+    await entry.runtime_data.coordinator.async_close_entry_sessions(entry.entry_id)
     return True
 
 
