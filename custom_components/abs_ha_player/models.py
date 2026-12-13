@@ -59,6 +59,8 @@ class AbsLibraryItem:
     title: str
     title_ignore_prefix: str = ""
     author_name: str = ""
+    series_name: str = ""
+    series_sequence: str = ""
     duration: float = 0.0
     num_audio_files: int = 0
     num_chapters: int = 0

@@ -33,7 +33,12 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .api import AbsAuthError, AbsClientError
-from .const import DOMAIN
+from .identifiers import (
+    build_media_source_id,
+    is_root_media_source_id,
+    parse_identifier,
+    strip_media_source_prefix,
+)
 from .media_source import AbsMediaSource
 from .models import AbsChapter, AbsConfigEntry
 from .playback import ActivePlaybackSession, PlaybackError
@@ -219,9 +224,11 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
 
         chapter = _chapter_for_position(session.chapters, position)
         if session.media_type == "podcast" and session.episode_id is not None:
-            self._attr_media_content_id = (
-                f"media-source://{DOMAIN}/episode/{self._entry.entry_id}/"
-                f"{session.library_item_id}/{session.episode_id}"
+            self._attr_media_content_id = build_media_source_id(
+                "episode",
+                self._entry.entry_id,
+                session.library_item_id,
+                session.episode_id,
             )
             self._attr_media_content_type = MediaType.EPISODE
             self._attr_media_title = session.display_title or None
@@ -232,8 +239,8 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
                 chapter.title if chapter is not None else (session.display_author or None)
             )
         else:
-            self._attr_media_content_id = (
-                f"media-source://{DOMAIN}/item/{self._entry.entry_id}/{session.library_item_id}"
+            self._attr_media_content_id = build_media_source_id(
+                "item", self._entry.entry_id, session.library_item_id
             )
             self._attr_media_content_type = MediaType.ALBUM
             self._attr_media_title = session.display_title or None
@@ -243,14 +250,13 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             self._attr_media_episode = None
 
     def _validate_listener_media_source_id(self, media_content_id: str) -> str:
-        prefix = f"media-source://{DOMAIN}/"
-        if not media_content_id.startswith(prefix):
+        identifier = strip_media_source_prefix(media_content_id)
+        if identifier is None:
             raise BrowseError(f"Unsupported media source for Bound Player: {media_content_id}")
-        identifier = media_content_id.removeprefix(prefix)
-        parts = identifier.split("/")
-        if len(parts) < 2 or parts[1] != self._entry.entry_id:
+        parsed = parse_identifier(identifier)
+        if parsed is None or parsed[1] != self._entry.entry_id:
             raise BrowseError(
-                f"Media item does not belong to listener {self._entry.title}: {media_content_id}"
+                f"Playable Item does not belong to Listener {self._entry.title}: {media_content_id}"
             )
         return identifier
 
@@ -259,12 +265,10 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         media_content_type: MediaType | str | None = None,
         media_content_id: str | None = None,
     ) -> BrowseMedia:
-        if not media_content_id or media_content_id in (
-            f"media-source://{DOMAIN}",
-            f"media-source://{DOMAIN}/",
-        ):
+        if is_root_media_source_id(media_content_id):
             return await AbsMediaSource(self.hass).async_browse_listener_root(self._entry)
 
+        assert media_content_id is not None
         self._validate_listener_media_source_id(media_content_id)
         return await media_source.async_browse_media(self.hass, media_content_id)
 
@@ -335,17 +339,17 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         if not items:
             raise HomeAssistantError("No in-progress Audiobookshelf items to resume")
 
-        target = items[0]
+        playable_item = items[0]
         episode_id = (
-            target.recent_episode.episode_id
-            if target.media_type == "podcast" and target.recent_episode is not None
+            playable_item.recent_episode.episode_id
+            if playable_item.media_type == "podcast" and playable_item.recent_episode is not None
             else None
         )
         try:
             _, play_media = await self._coordinator.async_prepare_session(
                 self._entry,
                 self._speaker_entity_id,
-                target.item_id,
+                playable_item.item_id,
                 episode_id=episode_id,
             )
         except PlaybackError as err:
@@ -406,7 +410,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             return
         await self._coordinator.async_seek(self._speaker_entity_id, position)
 
-    async def async_media_next_track(self) -> None:
+    async def _async_step_chapter(self, direction: int) -> None:
         session = self._get_active_session()
         if session is None:
             return
@@ -417,32 +421,27 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         if session.chapters:
             ordered = _ordered_chapters(session.chapters)
             current_idx = _chapter_index_for_position(ordered, current_pos)
-            if current_idx + 1 >= len(ordered):
-                return
-            target = ordered[current_idx + 1].start
-        else:
-            target = current_pos + CHAPTER_FALLBACK_SKIP_SECONDS
+            if direction > 0:
+                if current_idx + 1 >= len(ordered):
+                    return
+                destination = ordered[current_idx + 1].start
+            else:
+                prev_idx = max(0, current_idx - 1)
+                destination = ordered[prev_idx].start
+        elif direction > 0:
+            destination = current_pos + CHAPTER_FALLBACK_SKIP_SECONDS
             if session.duration > 0:
-                target = min(target, session.duration)
+                destination = min(destination, session.duration)
+        else:
+            destination = max(0.0, current_pos - CHAPTER_FALLBACK_SKIP_SECONDS)
 
-        await self._coordinator.async_seek(self._speaker_entity_id, target)
+        await self._coordinator.async_seek(self._speaker_entity_id, destination)
+
+    async def async_media_next_track(self) -> None:
+        await self._async_step_chapter(1)
 
     async def async_media_previous_track(self) -> None:
-        session = self._get_active_session()
-        if session is None:
-            return
-        current_pos = self._coordinator.get_extrapolated_position(self._speaker_entity_id)
-        if current_pos is None:
-            current_pos = session.last_valid_local_position or 0.0
-
-        if session.chapters:
-            ordered = _ordered_chapters(session.chapters)
-            current_idx = _chapter_index_for_position(ordered, current_pos)
-            target = ordered[current_idx - 1].start if current_idx > 0 else ordered[0].start
-        else:
-            target = max(0.0, current_pos - CHAPTER_FALLBACK_SKIP_SECONDS)
-
-        await self._coordinator.async_seek(self._speaker_entity_id, target)
+        await self._async_step_chapter(-1)
 
     async def async_set_volume_level(self, volume: float) -> None:
         await self.hass.services.async_call(

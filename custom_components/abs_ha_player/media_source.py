@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import NoReturn
+
 from homeassistant.components.media_player import BrowseError, MediaClass, MediaType
 from homeassistant.components.media_source.error import Unresolvable
 from homeassistant.components.media_source.models import (
@@ -11,8 +13,9 @@ from homeassistant.components.media_source.models import (
 from homeassistant.core import HomeAssistant
 
 from . import get_loaded_entries
-from .api import AbsClientError
+from .api import AbsAuthError, AbsClientError
 from .const import DOMAIN, NAME
+from .identifiers import build_identifier, parse_identifier
 from .models import (
     AbsAuthor,
     AbsChapter,
@@ -57,6 +60,37 @@ def _bucket_label(bucket_key: str) -> str:
     return "#" if bucket_key == NON_ALPHA_BUCKET else bucket_key
 
 
+def _series_sequence_for_book(book: AbsLibraryItem, series_name: str) -> str:
+    if book.series_sequence:
+        return book.series_sequence
+    if not book.series_name:
+        return ""
+    for part in book.series_name.split(","):
+        segment = part.strip()
+        if " #" not in segment:
+            continue
+        name, seq = segment.rsplit(" #", 1)
+        if name.strip().casefold() == series_name.strip().casefold():
+            return seq.strip()
+    if " #" in book.series_name:
+        return book.series_name.rsplit(" #", 1)[1].strip()
+    return ""
+
+
+def _sort_series_books(books: list[AbsLibraryItem], series_name: str) -> list[AbsLibraryItem]:
+    def _sort_key(pair: tuple[int, AbsLibraryItem]) -> tuple[int, float, str, int]:
+        idx, book = pair
+        seq = _series_sequence_for_book(book, series_name)
+        if not seq:
+            return (2, 0.0, "", idx)
+        try:
+            return (0, float(seq), "", idx)
+        except ValueError:
+            return (1, 0.0, seq.casefold(), idx)
+
+    return [book for _, book in sorted(enumerate(books), key=_sort_key)]
+
+
 async def async_get_media_source(hass: HomeAssistant) -> MediaSource:
     return AbsMediaSource(hass)
 
@@ -67,6 +101,11 @@ class AbsMediaSource(MediaSource):
     def __init__(self, hass: HomeAssistant) -> None:
         super().__init__(DOMAIN)
         self.hass = hass
+
+    def _raise_browse_error(self, entry: AbsConfigEntry, err: AbsClientError) -> NoReturn:
+        if isinstance(err, AbsAuthError):
+            entry.async_start_reauth(self.hass)
+        raise BrowseError(str(err)) from err
 
     def _get_loaded_entry(self, entry_id: str) -> AbsConfigEntry:
         for entry in get_loaded_entries(self.hass):
@@ -88,7 +127,7 @@ class AbsMediaSource(MediaSource):
         children_class = MediaClass.PODCAST if is_podcast else MediaClass.ALBUM
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"library/{entry.entry_id}/{library.library_id}",
+            identifier=build_identifier("library", entry.entry_id, library.library_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=media_type,
             title=library.name,
@@ -101,7 +140,7 @@ class AbsMediaSource(MediaSource):
     def _build_listener_node(entry: AbsConfigEntry) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"listener/{entry.entry_id}",
+            identifier=build_identifier("listener", entry.entry_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.APP,
             title=entry.title,
@@ -114,7 +153,7 @@ class AbsMediaSource(MediaSource):
     def _build_continue_listening_node(entry: AbsConfigEntry) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"continue/{entry.entry_id}",
+            identifier=build_identifier("continue", entry.entry_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.PLAYLIST,
             title="Continue Listening",
@@ -127,7 +166,7 @@ class AbsMediaSource(MediaSource):
     def _build_book_node(entry: AbsConfigEntry, item: AbsLibraryItem) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"item/{entry.entry_id}/{item.item_id}",
+            identifier=build_identifier("item", entry.entry_id, item.item_id),
             media_class=MediaClass.ALBUM,
             media_content_type=MediaType.ALBUM,
             title=item.title,
@@ -148,7 +187,7 @@ class AbsMediaSource(MediaSource):
         title = f"{show_title} - {episode.title}" if show_title else episode.title
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"episode/{entry.entry_id}/{item_id}/{episode.episode_id}",
+            identifier=build_identifier("episode", entry.entry_id, item_id, episode.episode_id),
             media_class=MediaClass.EPISODE,
             media_content_type=MediaType.EPISODE,
             title=title,
@@ -163,7 +202,7 @@ class AbsMediaSource(MediaSource):
     ) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"chapter/{entry.entry_id}/{item_id}/{chapter.index}",
+            identifier=build_identifier("chapter", entry.entry_id, item_id, chapter.index),
             media_class=MediaClass.TRACK,
             media_content_type=MediaType.TRACK,
             title=f"{chapter.title} ({_format_timestamp(chapter.start)})",
@@ -181,7 +220,7 @@ class AbsMediaSource(MediaSource):
         )
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"series/{entry.entry_id}/{library_id}/{series.series_id}",
+            identifier=build_identifier("series", entry.entry_id, library_id, series.series_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.ALBUM,
             title=series.name,
@@ -197,7 +236,7 @@ class AbsMediaSource(MediaSource):
     ) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"author/{entry.entry_id}/{library_id}/{author.author_id}",
+            identifier=build_identifier("author", entry.entry_id, library_id, author.author_id),
             media_class=MediaClass.ARTIST,
             media_content_type=MediaType.ARTIST,
             title=author.name,
@@ -210,7 +249,7 @@ class AbsMediaSource(MediaSource):
     def _build_podcast_node(entry: AbsConfigEntry, show: AbsLibraryItem) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"podcast/{entry.entry_id}/{show.item_id}",
+            identifier=build_identifier("podcast", entry.entry_id, show.item_id),
             media_class=MediaClass.PODCAST,
             media_content_type=MediaType.PODCAST,
             title=show.title,
@@ -227,12 +266,13 @@ class AbsMediaSource(MediaSource):
         ]
 
     async def _async_browse_continue_listening(self, entry: AbsConfigEntry) -> BrowseMediaSource:
+        runtime = entry.runtime_data
         try:
-            items = await entry.runtime_data.client.async_get_items_in_progress(
-                enabled_library_ids=entry.runtime_data.enabled_library_ids
+            items = await runtime.client.async_get_items_in_progress(
+                enabled_library_ids=runtime.enabled_library_ids
             )
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
         children: list[BrowseMediaSource] = []
         for item in items:
@@ -250,7 +290,7 @@ class AbsMediaSource(MediaSource):
 
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"continue/{entry.entry_id}",
+            identifier=build_identifier("continue", entry.entry_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.PLAYLIST,
             title="Continue Listening",
@@ -271,7 +311,7 @@ class AbsMediaSource(MediaSource):
     ) -> BrowseMediaSource:
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"category/{entry.entry_id}/{library.library_id}/{category}",
+            identifier=build_identifier("category", entry.entry_id, library.library_id, category),
             media_class=MediaClass.DIRECTORY,
             media_content_type=media_content_type,
             title=title,
@@ -284,10 +324,11 @@ class AbsMediaSource(MediaSource):
         self, entry: AbsConfigEntry, library_id: str
     ) -> BrowseMediaSource:
         library = self._get_enabled_library(entry, library_id)
+        library_identifier = build_identifier("library", entry.entry_id, library.library_id)
         if library.media_type == "book":
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"library/{entry.entry_id}/{library.library_id}",
+                identifier=library_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.ALBUM,
                 title=library.name,
@@ -321,18 +362,19 @@ class AbsMediaSource(MediaSource):
             )
 
         if library.media_type == "podcast":
+            client = entry.runtime_data.client
             try:
-                shows = await entry.runtime_data.client.async_get_library_items(
+                shows = await client.async_get_library_items(
                     library.library_id,
                     sort="media.metadata.title",
                     audio_only=False,
                 )
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
 
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"library/{entry.entry_id}/{library.library_id}",
+                identifier=library_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.PODCAST,
                 title=library.name,
@@ -355,20 +397,25 @@ class AbsMediaSource(MediaSource):
         if library.media_type != "book":
             raise BrowseError(f"Library {library_id} is not an audiobook library")
 
+        client = entry.runtime_data.client
+        category_identifier = build_identifier(
+            "category", entry.entry_id, library.library_id, category
+        )
+
         if category == "in_progress":
             try:
-                items = await entry.runtime_data.client.async_get_library_items(
+                items = await client.async_get_library_items(
                     library.library_id,
                     filter_group="progress",
                     filter_value="in-progress",
                     audio_only=True,
                 )
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
 
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"category/{entry.entry_id}/{library.library_id}/in_progress",
+                identifier=category_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.ALBUM,
                 title="In Progress",
@@ -380,15 +427,15 @@ class AbsMediaSource(MediaSource):
 
         if category == "series":
             try:
-                series_list = await entry.runtime_data.client.async_get_library_series(
+                series_list = await client.async_get_library_series(
                     library.library_id, audio_only=True
                 )
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
 
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"category/{entry.entry_id}/{library.library_id}/series",
+                identifier=category_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.ALBUM,
                 title="Series",
@@ -403,15 +450,13 @@ class AbsMediaSource(MediaSource):
 
         if category == "authors":
             try:
-                authors = await entry.runtime_data.client.async_get_library_authors(
-                    library.library_id
-                )
+                authors = await client.async_get_library_authors(library.library_id)
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
 
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"category/{entry.entry_id}/{library.library_id}/authors",
+                identifier=category_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.ARTIST,
                 title="Authors",
@@ -425,13 +470,13 @@ class AbsMediaSource(MediaSource):
 
         if category == "all_books":
             try:
-                books = await entry.runtime_data.client.async_get_library_items(
+                books = await client.async_get_library_items(
                     library.library_id,
                     sort="media.metadata.title",
                     audio_only=True,
                 )
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
 
             present_keys = {_bucket_key_for_item(book) for book in books}
             ordered_keys = sorted(key for key in present_keys if key != NON_ALPHA_BUCKET)
@@ -440,7 +485,7 @@ class AbsMediaSource(MediaSource):
 
             return BrowseMediaSource(
                 domain=DOMAIN,
-                identifier=f"category/{entry.entry_id}/{library.library_id}/all_books",
+                identifier=category_identifier,
                 media_class=MediaClass.DIRECTORY,
                 media_content_type=MediaType.ALBUM,
                 title="All Books",
@@ -449,7 +494,9 @@ class AbsMediaSource(MediaSource):
                 children=[
                     BrowseMediaSource(
                         domain=DOMAIN,
-                        identifier=f"bucket/{entry.entry_id}/{library.library_id}/{key}",
+                        identifier=build_identifier(
+                            "bucket", entry.entry_id, library.library_id, key
+                        ),
                         media_class=MediaClass.DIRECTORY,
                         media_content_type=MediaType.ALBUM,
                         title=_bucket_label(key),
@@ -471,12 +518,11 @@ class AbsMediaSource(MediaSource):
         if library.media_type != "book":
             raise BrowseError(f"Library {library_id} is not an audiobook library")
 
+        client = entry.runtime_data.client
         try:
-            series_list = await entry.runtime_data.client.async_get_library_series(
-                library.library_id, audio_only=True
-            )
+            series_list = await client.async_get_library_series(library.library_id, audio_only=True)
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
         matched = next((s for s in series_list if s.series_id == series_id), None)
         if matched is None:
@@ -485,18 +531,20 @@ class AbsMediaSource(MediaSource):
         books = list(matched.books)
         if not books:
             try:
-                books = await entry.runtime_data.client.async_get_library_items(
+                books = await client.async_get_library_items(
                     library.library_id,
                     filter_group="series",
                     filter_value=series_id,
+                    sort="sequence",
                     audio_only=True,
                 )
             except AbsClientError as err:
-                raise BrowseError(str(err)) from err
+                self._raise_browse_error(entry, err)
+            books = _sort_series_books(books, matched.name)
 
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"series/{entry.entry_id}/{library.library_id}/{series_id}",
+            identifier=build_identifier("series", entry.entry_id, library.library_id, series_id),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.ALBUM,
             title=matched.name,
@@ -504,7 +552,7 @@ class AbsMediaSource(MediaSource):
             can_expand=True,
             children=[self._build_book_node(entry, book) for book in books],
             children_media_class=MediaClass.ALBUM,
-            thumbnail=(entry.runtime_data.client.cover_url(books[0].item_id) if books else None),
+            thumbnail=(client.cover_url(books[0].item_id) if books else None),
         )
 
     async def _async_browse_author(
@@ -514,8 +562,9 @@ class AbsMediaSource(MediaSource):
         if library.media_type != "book":
             raise BrowseError(f"Library {library_id} is not an audiobook library")
 
+        client = entry.runtime_data.client
         try:
-            books = await entry.runtime_data.client.async_get_library_items(
+            books = await client.async_get_library_items(
                 library.library_id,
                 filter_group="authors",
                 filter_value=author_id,
@@ -523,12 +572,12 @@ class AbsMediaSource(MediaSource):
                 audio_only=True,
             )
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
         title = books[0].author_name if books and books[0].author_name else "Author"
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"author/{entry.entry_id}/{library.library_id}/{author_id}",
+            identifier=build_identifier("author", entry.entry_id, library.library_id, author_id),
             media_class=MediaClass.ARTIST,
             media_content_type=MediaType.ARTIST,
             title=title,
@@ -547,21 +596,22 @@ class AbsMediaSource(MediaSource):
         if not _is_valid_bucket_key(bucket_key):
             raise BrowseError(f"Unsupported Audiobookshelf bucket: {bucket_key}")
 
+        client = entry.runtime_data.client
         try:
-            books = await entry.runtime_data.client.async_get_library_items(
+            books = await client.async_get_library_items(
                 library.library_id,
                 sort="media.metadata.title",
                 audio_only=True,
             )
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
         bucket_books = [book for book in books if _bucket_key_for_item(book) == bucket_key]
         bucket_books.sort(key=lambda book: _bucket_sort_title(book).casefold())
 
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"bucket/{entry.entry_id}/{library.library_id}/{bucket_key}",
+            identifier=build_identifier("bucket", entry.entry_id, library.library_id, bucket_key),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.ALBUM,
             title=_bucket_label(bucket_key),
@@ -572,19 +622,20 @@ class AbsMediaSource(MediaSource):
         )
 
     async def _async_browse_book(self, entry: AbsConfigEntry, item_id: str) -> BrowseMediaSource:
+        runtime = entry.runtime_data
         try:
-            book = await entry.runtime_data.client.async_get_item(item_id)
+            book = await runtime.client.async_get_item(item_id)
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
-        if book.library_id not in entry.runtime_data.enabled_library_ids:
+        if book.library_id not in runtime.enabled_library_ids:
             raise BrowseError(f"Audiobookshelf item library is not enabled: {item_id}")
         if book.media_type != "book" or not book.has_playable_audio:
             raise BrowseError(f"Audiobookshelf item is not a playable audiobook: {item_id}")
 
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"item/{entry.entry_id}/{book.item_id}",
+            identifier=build_identifier("item", entry.entry_id, book.item_id),
             media_class=MediaClass.ALBUM,
             media_content_type=MediaType.ALBUM,
             title=book.title,
@@ -594,23 +645,24 @@ class AbsMediaSource(MediaSource):
                 self._build_chapter_node(entry, book.item_id, chapter) for chapter in book.chapters
             ],
             children_media_class=MediaClass.TRACK,
-            thumbnail=entry.runtime_data.client.cover_url(book.item_id),
+            thumbnail=runtime.client.cover_url(book.item_id),
         )
 
     async def _async_browse_podcast(self, entry: AbsConfigEntry, item_id: str) -> BrowseMediaSource:
+        runtime = entry.runtime_data
         try:
-            podcast = await entry.runtime_data.client.async_get_item(item_id)
+            podcast = await runtime.client.async_get_item(item_id)
         except AbsClientError as err:
-            raise BrowseError(str(err)) from err
+            self._raise_browse_error(entry, err)
 
-        if podcast.library_id not in entry.runtime_data.enabled_library_ids:
+        if podcast.library_id not in runtime.enabled_library_ids:
             raise BrowseError(f"Audiobookshelf podcast library is not enabled: {item_id}")
         if podcast.media_type != "podcast":
             raise BrowseError(f"Audiobookshelf item is not a podcast: {item_id}")
 
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"podcast/{entry.entry_id}/{podcast.item_id}",
+            identifier=build_identifier("podcast", entry.entry_id, podcast.item_id),
             media_class=MediaClass.PODCAST,
             media_content_type=MediaType.PODCAST,
             title=podcast.title,
@@ -621,13 +673,15 @@ class AbsMediaSource(MediaSource):
                 for episode in podcast.episodes
             ],
             children_media_class=MediaClass.EPISODE,
-            thumbnail=entry.runtime_data.client.cover_url(podcast.item_id),
+            thumbnail=runtime.client.cover_url(podcast.item_id),
         )
 
     async def async_browse_listener_root(
         self, entry: AbsConfigEntry, *, identifier: str | None = None
     ) -> BrowseMediaSource:
-        node_identifier = f"listener/{entry.entry_id}" if identifier is None else identifier
+        node_identifier = (
+            build_identifier("listener", entry.entry_id) if identifier is None else identifier
+        )
         title = NAME if node_identifier == "" else entry.title
         return BrowseMediaSource(
             domain=DOMAIN,
@@ -662,67 +716,61 @@ class AbsMediaSource(MediaSource):
                 children_media_class=MediaClass.DIRECTORY,
             )
 
-        parts = identifier.split("/")
-        if len(parts) == 2 and parts[0] == "listener":
-            entry = self._get_loaded_entry(parts[1])
-            return await self.async_browse_listener_root(entry)
+        parsed = parse_identifier(identifier)
+        if parsed is None:
+            raise BrowseError(f"Unsupported Audiobookshelf media identifier: {identifier}")
 
-        if len(parts) == 2 and parts[0] == "continue":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_continue_listening(entry)
-
-        if len(parts) == 3 and parts[0] == "library":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_library(entry, parts[2])
-
-        if len(parts) == 4 and parts[0] == "category":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_category(entry, parts[2], parts[3])
-
-        if len(parts) == 4 and parts[0] == "series":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_series(entry, parts[2], parts[3])
-
-        if len(parts) == 4 and parts[0] == "author":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_author(entry, parts[2], parts[3])
-
-        if len(parts) == 4 and parts[0] == "bucket":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_bucket(entry, parts[2], parts[3])
-
-        if len(parts) == 3 and parts[0] == "item":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_book(entry, parts[2])
-
-        if len(parts) == 3 and parts[0] == "podcast":
-            entry = self._get_loaded_entry(parts[1])
-            return await self._async_browse_podcast(entry, parts[2])
+        kind, entry_id, rest = parsed
+        if kind == "listener" and not rest:
+            return await self.async_browse_listener_root(self._get_loaded_entry(entry_id))
+        if kind == "continue" and not rest:
+            return await self._async_browse_continue_listening(self._get_loaded_entry(entry_id))
+        if kind == "library" and len(rest) == 1:
+            return await self._async_browse_library(self._get_loaded_entry(entry_id), rest[0])
+        if kind == "category" and len(rest) == 2:
+            return await self._async_browse_category(
+                self._get_loaded_entry(entry_id), rest[0], rest[1]
+            )
+        if kind == "series" and len(rest) == 2:
+            return await self._async_browse_series(
+                self._get_loaded_entry(entry_id), rest[0], rest[1]
+            )
+        if kind == "author" and len(rest) == 2:
+            return await self._async_browse_author(
+                self._get_loaded_entry(entry_id), rest[0], rest[1]
+            )
+        if kind == "bucket" and len(rest) == 2:
+            return await self._async_browse_bucket(
+                self._get_loaded_entry(entry_id), rest[0], rest[1]
+            )
+        if kind == "item" and len(rest) == 1:
+            return await self._async_browse_book(self._get_loaded_entry(entry_id), rest[0])
+        if kind == "podcast" and len(rest) == 1:
+            return await self._async_browse_podcast(self._get_loaded_entry(entry_id), rest[0])
 
         raise BrowseError(f"Unsupported Audiobookshelf media identifier: {identifier}")
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         identifier = item.identifier or ""
-        parts = identifier.split("/")
-        if not parts:
+        parsed = parse_identifier(identifier)
+        if parsed is None:
             raise Unresolvable(f"Unable to resolve Audiobookshelf media identifier: {identifier}")
 
-        kind = parts[0]
-        entry_id: str
+        kind, entry_id, rest = parsed
         item_id: str
         episode_id: str | None = None
         chapter_index: int | None = None
 
-        if kind == "item" and len(parts) == 3:
-            _, entry_id, item_id = parts
-        elif kind == "chapter" and len(parts) == 4:
-            _, entry_id, item_id, raw_chapter = parts
+        if kind == "item" and len(rest) == 1:
+            item_id = rest[0]
+        elif kind == "chapter" and len(rest) == 2:
+            item_id, raw_chapter = rest
             try:
                 chapter_index = int(raw_chapter)
             except ValueError as err:
                 raise Unresolvable(f"Invalid chapter index: {raw_chapter}") from err
-        elif kind == "episode" and len(parts) == 4:
-            _, entry_id, item_id, episode_id = parts
+        elif kind == "episode" and len(rest) == 2:
+            item_id, episode_id = rest
         else:
             raise Unresolvable(f"Unable to resolve Audiobookshelf media identifier: {identifier}")
 

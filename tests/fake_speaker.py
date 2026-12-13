@@ -93,6 +93,7 @@ class FakeSpeaker:
     zero_position_on_stop: bool = False
     talkback: bool = False
     auto_play: bool = True
+    defer_play_media_state: bool = False
     track_duration: float = 3600.0
     state: str = MediaPlayerState.IDLE
     media_content_id: str | None = None
@@ -112,6 +113,7 @@ class FakeSpeaker:
     volume_down_calls: int = 0
     volume_mute_calls: list[bool] = field(default_factory=list)
     service_log: list[tuple[str, Any, str]] = field(default_factory=list)
+    _pending_play: tuple[str, str] | None = field(default=None, repr=False)
     _entity: FakeSpeakerEntity | None = field(default=None, repr=False)
 
     def _current_features(self) -> int:
@@ -189,6 +191,9 @@ class FakeSpeaker:
                 "original_media_content_id": media_content_id,
             }
         )
+        if self.defer_play_media_state:
+            self._pending_play = (resolved_id, resolved_type)
+            return
         self.media_content_id = resolved_id
         self.media_content_type = resolved_type
         self.media_position = None if self.omit_position else 0.0
@@ -197,6 +202,17 @@ class FakeSpeaker:
             self.state = MediaPlayerState.PLAYING
         else:
             self.state = MediaPlayerState.BUFFERING
+        self.write_state()
+
+    def apply_pending_play(self) -> None:
+        assert self._pending_play is not None
+        resolved_id, resolved_type = self._pending_play
+        self._pending_play = None
+        self.media_content_id = resolved_id
+        self.media_content_type = resolved_type
+        self.media_position = None if self.omit_position else 0.0
+        self.media_position_updated_at = None if self.omit_position else dt_util.utcnow()
+        self.state = MediaPlayerState.PLAYING
         self.write_state()
 
     def finish_buffering(self) -> None:

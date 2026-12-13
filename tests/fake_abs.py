@@ -284,6 +284,7 @@ class FakeAbsServer:
         self.auth_error_status = 401
         self.text_plain_json = False
         self.omit_inline_stats = False
+        self.omit_series_books = False
         self.paginated_authors = False
         self.max_page_size: int | None = None
         self.status_overrides: dict[str, int] = {}
@@ -827,14 +828,14 @@ class FakeAbsServer:
                 grouped.items(), key=lambda pair: pair[1][0].casefold()
             ):
                 ordered_books = sorted(books, key=_seq_sort_key)
-                series_list.append(
-                    {
-                        "id": series_id,
-                        "name": series_name,
-                        "books": [book.to_minified_json() for book in ordered_books],
-                        "totalDuration": sum(book.duration for book in ordered_books),
-                    }
-                )
+                series_entry: dict[str, Any] = {
+                    "id": series_id,
+                    "name": series_name,
+                    "totalDuration": sum(book.duration for book in ordered_books),
+                }
+                if not self.omit_series_books:
+                    series_entry["books"] = [book.to_minified_json() for book in ordered_books]
+                series_list.append(series_entry)
 
             total = len(series_list)
             limit = int(url.query.get("limit", "0"))

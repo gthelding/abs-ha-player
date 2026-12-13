@@ -46,6 +46,16 @@ from .models import AbsLibrary, AbsListenerIdentity
 from .speakers import get_eligible_speakers
 
 
+def _map_abs_error(err: AbsClientError) -> str:
+    if isinstance(err, AbsNotAudiobookshelfError):
+        return "not_audiobookshelf"
+    if isinstance(err, AbsAuthError):
+        return "invalid_auth"
+    if isinstance(err, AbsConnectionError):
+        return "cannot_connect"
+    return "unknown"
+
+
 def _credentials_schema(default_url: str = "") -> vol.Schema:
     return vol.Schema(
         {
@@ -127,14 +137,8 @@ class AbsConfigFlow(ConfigFlow, domain=DOMAIN):
             default_url = server_url
             try:
                 client, identity = await self._validate_credentials(server_url, api_key)
-            except AbsNotAudiobookshelfError:
-                errors["base"] = "not_audiobookshelf"
-            except AbsAuthError:
-                errors["base"] = "invalid_auth"
-            except AbsConnectionError:
-                errors["base"] = "cannot_connect"
-            except AbsClientError:
-                errors["base"] = "unknown"
+            except AbsClientError as err:
+                errors["base"] = _map_abs_error(err)
             else:
                 unique_id = build_unique_id(server_url, identity.user_id)
                 await self.async_set_unique_id(unique_id)
@@ -142,12 +146,8 @@ class AbsConfigFlow(ConfigFlow, domain=DOMAIN):
 
                 try:
                     libraries = await client.async_get_libraries(audio_only=True)
-                except AbsAuthError:
-                    errors["base"] = "invalid_auth"
-                except AbsConnectionError:
-                    errors["base"] = "cannot_connect"
-                except AbsClientError:
-                    errors["base"] = "unknown"
+                except AbsClientError as err:
+                    errors["base"] = _map_abs_error(err)
                 else:
                     if not libraries:
                         errors["base"] = "no_audio_libraries"
@@ -211,14 +211,8 @@ class AbsConfigFlow(ConfigFlow, domain=DOMAIN):
             default_url = server_url
             try:
                 client, identity = await self._validate_credentials(server_url, api_key)
-            except AbsNotAudiobookshelfError:
-                errors["base"] = "not_audiobookshelf"
-            except AbsAuthError:
-                errors["base"] = "invalid_auth"
-            except AbsConnectionError:
-                errors["base"] = "cannot_connect"
-            except AbsClientError:
-                errors["base"] = "unknown"
+            except AbsClientError as err:
+                errors["base"] = _map_abs_error(err)
             else:
                 new_unique_id = build_unique_id(client.base_url, identity.user_id)
                 if new_unique_id != entry.unique_id:
@@ -256,14 +250,8 @@ class AbsConfigFlow(ConfigFlow, domain=DOMAIN):
             api_key = str(user_input[CONF_API_KEY]).strip()
             try:
                 client, identity = await self._validate_credentials(server_url, api_key)
-            except AbsNotAudiobookshelfError:
-                errors["base"] = "not_audiobookshelf"
-            except AbsAuthError:
-                errors["base"] = "invalid_auth"
-            except AbsConnectionError:
-                errors["base"] = "cannot_connect"
-            except AbsClientError:
-                errors["base"] = "unknown"
+            except AbsClientError as err:
+                errors["base"] = _map_abs_error(err)
             else:
                 await self.async_set_unique_id(build_unique_id(client.base_url, identity.user_id))
                 self._abort_if_unique_id_mismatch()
@@ -292,17 +280,29 @@ class AbsConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AbsOptionsFlow(OptionsFlowWithReload):
+    def __init__(self) -> None:
+        self._libraries_fetch_failed = False
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self.config_entry
         if user_input is not None:
+            if self._libraries_fetch_failed:
+                enabled_libraries = list(
+                    entry.options.get(
+                        CONF_ENABLED_LIBRARIES,
+                        entry.data.get(CONF_ENABLED_LIBRARIES, []),
+                    )
+                )
+            else:
+                enabled_libraries = list(user_input.get(CONF_ENABLED_LIBRARIES, []))
             return self.async_create_entry(
                 data={
-                    CONF_ENABLED_LIBRARIES: list(user_input.get(CONF_ENABLED_LIBRARIES, [])),
+                    CONF_ENABLED_LIBRARIES: enabled_libraries,
                     CONF_BOUND_SPEAKERS: list(user_input.get(CONF_BOUND_SPEAKERS, [])),
                 }
             )
 
         errors: dict[str, str] = {}
-        entry = self.config_entry
         client = AbsApiClient(
             async_get_clientsession(self.hass),
             str(entry.data[CONF_SERVER_URL]),
@@ -310,14 +310,12 @@ class AbsOptionsFlow(OptionsFlowWithReload):
         )
 
         libraries: list[AbsLibrary] = []
+        self._libraries_fetch_failed = False
         try:
             libraries = await client.async_get_libraries(audio_only=True)
-        except AbsAuthError:
-            errors["base"] = "invalid_auth"
-        except AbsConnectionError:
-            errors["base"] = "cannot_connect"
-        except AbsClientError:
-            errors["base"] = "unknown"
+        except AbsClientError as err:
+            self._libraries_fetch_failed = True
+            errors["base"] = _map_abs_error(err)
 
         current_libraries = list(
             entry.options.get(

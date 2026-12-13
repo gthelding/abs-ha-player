@@ -570,3 +570,62 @@ async def test_setup_connection_error_enters_setup_retry_and_options_maps_error(
     options_result = await hass.config_entries.options.async_init(entry.entry_id)
     assert options_result["type"] is FlowResultType.FORM
     assert options_result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_options_flow_preserves_enabled_libraries_when_fetch_fails_transiently(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    fake_abs_server: FakeAbsServer,
+) -> None:
+    register_fake_speaker(
+        hass,
+        "media_player.office_speaker",
+        friendly_name="Office Speaker",
+        supported_features=int(STANDARD_SPEAKER_FEATURES),
+    )
+    register_fake_speaker(
+        hass,
+        "media_player.bedroom_speaker",
+        friendly_name="Bedroom Speaker",
+        supported_features=int(STANDARD_SPEAKER_FEATURES),
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="greg (abs.example.com)",
+        unique_id="abs.example.com:443:usr-greg",
+        data={
+            "server_url": DEFAULT_SERVER_URL,
+            "api_key": GREG_API_KEY,
+            "user_id": "usr-greg",
+            "username": "greg",
+        },
+        options={
+            "enabled_libraries": ["lib-audiobooks"],
+            "bound_speakers": ["media_player.office_speaker"],
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    fake_abs_server.status_overrides["/api/libraries"] = 500
+    options_form = await hass.config_entries.options.async_init(entry.entry_id)
+    assert options_form["type"] is FlowResultType.FORM
+    assert options_form["errors"] == {"base": "unknown"}
+
+    fake_abs_server.status_overrides.clear()
+    submitted = await hass.config_entries.options.async_configure(
+        options_form["flow_id"],
+        user_input={
+            "enabled_libraries": [],
+            "bound_speakers": ["media_player.bedroom_speaker"],
+        },
+    )
+    assert submitted["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+
+    assert entry.options["enabled_libraries"] == ["lib-audiobooks"]
+    assert entry.options["bound_speakers"] == ["media_player.bedroom_speaker"]
+    assert [lib.library_id for lib in entry.runtime_data.libraries] == ["lib-audiobooks"]
+    assert entry.runtime_data.bound_speakers == ("media_player.bedroom_speaker",)

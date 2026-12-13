@@ -172,6 +172,13 @@ def _parse_library_item(raw: Any) -> AbsLibraryItem | None:
     title = str(metadata.get("title") or "").strip() or item_id
     title_ignore_prefix = str(metadata.get("titleIgnorePrefix") or "").strip()
     author_name = str(metadata.get("authorName") or metadata.get("author") or "").strip()
+    series_name = str(metadata.get("seriesName") or "").strip()
+    series_sequence = str(raw.get("sequence") or "").strip()
+    if not series_sequence and isinstance(metadata.get("series"), list):
+        for raw_series in metadata["series"]:
+            if isinstance(raw_series, dict) and raw_series.get("sequence"):
+                series_sequence = str(raw_series["sequence"]).strip()
+                break
 
     duration = float(media.get("duration") or 0.0)
     num_audio_files_raw = media.get("numAudioFiles")
@@ -211,6 +218,8 @@ def _parse_library_item(raw: Any) -> AbsLibraryItem | None:
         title=title,
         title_ignore_prefix=title_ignore_prefix,
         author_name=author_name,
+        series_name=series_name,
+        series_sequence=series_sequence,
         duration=duration,
         num_audio_files=num_audio_files,
         num_chapters=num_chapters,
@@ -328,7 +337,7 @@ class AbsApiClient:
         user_id = payload.get("id")
         username = payload.get("username")
         if not user_id or not username:
-            raise AbsClientError("Audiobookshelf /api/me response missing user identity")
+            raise AbsClientError("Audiobookshelf /api/me response missing Listener identity")
         return AbsListenerIdentity(
             user_id=str(user_id),
             username=str(username),
@@ -560,6 +569,49 @@ class AbsApiClient:
             items.append(item)
         return items
 
+    async def _async_get_paginated(
+        self,
+        path: str,
+        *,
+        base_params: dict[str, str],
+        page_size: int = DEFAULT_PAGE_SIZE,
+        unpaginated_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page = 0
+        fetched_raw = 0
+
+        while True:
+            params = {
+                **base_params,
+                "limit": str(page_size),
+                "page": str(page),
+            }
+            payload = await self._request_json_dict("GET", path, params=params)
+            unpaginated = unpaginated_key is not None and isinstance(
+                payload.get(unpaginated_key), list
+            )
+            raw_results = payload.get(unpaginated_key) if unpaginated else payload.get("results")
+            if not isinstance(raw_results, list) or not raw_results:
+                break
+
+            fetched_raw += len(raw_results)
+            results.extend(raw for raw in raw_results if isinstance(raw, dict))
+
+            if unpaginated:
+                break
+            total_raw = payload.get("total")
+            returned_limit = int(payload.get("limit", page_size) or 0)
+            if returned_limit == 0:
+                break
+            if total_raw is not None and fetched_raw >= int(total_raw):
+                break
+            if len(raw_results) < returned_limit:
+                break
+            page += 1
+
+        return results
+
     async def async_get_library_items(
         self,
         library_id: str,
@@ -571,48 +623,26 @@ class AbsApiClient:
         page_size: int = DEFAULT_PAGE_SIZE,
         audio_only: bool = True,
     ) -> list[AbsLibraryItem]:
+        base_params: dict[str, str] = {"minified": "1"}
+        if sort:
+            base_params["sort"] = sort
+            base_params["desc"] = "1" if desc else "0"
+        if filter_group and filter_value is not None:
+            base_params["filter"] = _encode_library_filter(filter_group, filter_value)
+
+        raw_results = await self._async_get_paginated(
+            f"/api/libraries/{library_id}/items",
+            base_params=base_params,
+            page_size=page_size,
+        )
         items: list[AbsLibraryItem] = []
-        page = 0
-        fetched_raw = 0
-
-        while True:
-            params: dict[str, str] = {
-                "minified": "1",
-                "limit": str(page_size),
-                "page": str(page),
-            }
-            if sort:
-                params["sort"] = sort
-                params["desc"] = "1" if desc else "0"
-            if filter_group and filter_value is not None:
-                params["filter"] = _encode_library_filter(filter_group, filter_value)
-
-            payload = await self._request_json_dict(
-                "GET", f"/api/libraries/{library_id}/items", params=params
-            )
-            raw_results = payload.get("results")
-            if not isinstance(raw_results, list) or not raw_results:
-                break
-
-            fetched_raw += len(raw_results)
-            for raw in raw_results:
-                item = _parse_library_item(raw)
-                if item is None:
-                    continue
-                if audio_only and item.media_type == "book" and not item.has_playable_audio:
-                    continue
-                items.append(item)
-
-            total_raw = payload.get("total")
-            returned_limit = int(payload.get("limit", page_size) or 0)
-            if returned_limit == 0:
-                break
-            if total_raw is not None and fetched_raw >= int(total_raw):
-                break
-            if len(raw_results) < returned_limit:
-                break
-            page += 1
-
+        for raw in raw_results:
+            item = _parse_library_item(raw)
+            if item is None:
+                continue
+            if audio_only and item.media_type == "book" and not item.has_playable_audio:
+                continue
+            items.append(item)
         return items
 
     async def async_get_library_series(
@@ -622,61 +652,34 @@ class AbsApiClient:
         page_size: int = DEFAULT_PAGE_SIZE,
         audio_only: bool = True,
     ) -> list[AbsSeries]:
+        raw_results = await self._async_get_paginated(
+            f"/api/libraries/{library_id}/series",
+            base_params={"minified": "1", "sort": "name", "desc": "0"},
+            page_size=page_size,
+        )
         series_list: list[AbsSeries] = []
-        page = 0
-        fetched_raw = 0
+        for raw in raw_results:
+            series_id = str(raw.get("id") or "")
+            name = str(raw.get("name") or "").strip()
+            if not series_id or not name:
+                continue
 
-        while True:
-            params = {
-                "minified": "1",
-                "sort": "name",
-                "desc": "0",
-                "limit": str(page_size),
-                "page": str(page),
-            }
-            payload = await self._request_json_dict(
-                "GET", f"/api/libraries/{library_id}/series", params=params
-            )
-            raw_results = payload.get("results")
-            if not isinstance(raw_results, list) or not raw_results:
-                break
-
-            fetched_raw += len(raw_results)
-            for raw in raw_results:
-                if not isinstance(raw, dict):
-                    continue
-                series_id = str(raw.get("id") or "")
-                name = str(raw.get("name") or "").strip()
-                if not series_id or not name:
-                    continue
-
-                raw_books = raw.get("books")
-                books: list[AbsLibraryItem] = []
-                if isinstance(raw_books, list):
-                    for raw_book in raw_books:
-                        book = _parse_library_item(raw_book)
-                        if book is None:
-                            continue
-                        if audio_only and not book.has_playable_audio:
-                            continue
-                        books.append(book)
-                    if audio_only and not books:
+            raw_books = raw.get("books")
+            books: list[AbsLibraryItem] = []
+            if isinstance(raw_books, list):
+                for raw_book in raw_books:
+                    book = _parse_library_item(raw_book)
+                    if book is None:
                         continue
-                elif audio_only and float(raw.get("totalDuration") or 0.0) <= 0:
+                    if audio_only and not book.has_playable_audio:
+                        continue
+                    books.append(book)
+                if audio_only and not books:
                     continue
+            elif audio_only and float(raw.get("totalDuration") or 0.0) <= 0:
+                continue
 
-                series_list.append(AbsSeries(series_id=series_id, name=name, books=tuple(books)))
-
-            total_raw = payload.get("total")
-            returned_limit = int(payload.get("limit", page_size) or 0)
-            if returned_limit == 0:
-                break
-            if total_raw is not None and fetched_raw >= int(total_raw):
-                break
-            if len(raw_results) < returned_limit:
-                break
-            page += 1
-
+            series_list.append(AbsSeries(series_id=series_id, name=name, books=tuple(books)))
         return series_list
 
     async def async_get_library_authors(
@@ -685,48 +688,20 @@ class AbsApiClient:
         *,
         page_size: int = DEFAULT_PAGE_SIZE,
     ) -> list[AbsAuthor]:
+        raw_authors = await self._async_get_paginated(
+            f"/api/libraries/{library_id}/authors",
+            base_params={"sort": "name", "desc": "0"},
+            page_size=page_size,
+            unpaginated_key="authors",
+        )
         authors: list[AbsAuthor] = []
-        page = 0
-        fetched_raw = 0
-
-        while True:
-            params = {
-                "sort": "name",
-                "desc": "0",
-                "limit": str(page_size),
-                "page": str(page),
-            }
-            payload = await self._request_json_dict(
-                "GET", f"/api/libraries/{library_id}/authors", params=params
-            )
-
-            unpaginated = isinstance(payload.get("authors"), list)
-            raw_authors = payload.get("authors") if unpaginated else payload.get("results")
-            if not isinstance(raw_authors, list) or not raw_authors:
-                break
-
-            fetched_raw += len(raw_authors)
-            for raw in raw_authors:
-                if not isinstance(raw, dict):
-                    continue
-                author_id = str(raw.get("id") or "")
-                name = str(raw.get("name") or "").strip()
-                if not author_id or not name:
-                    continue
-                num_books = int(raw.get("numBooks") or 0)
-                authors.append(AbsAuthor(author_id=author_id, name=name, num_books=num_books))
-
-            if unpaginated:
-                break
-            total_raw = payload.get("total")
-            returned_limit = int(payload.get("limit", page_size) or 0)
-            if returned_limit == 0:
-                break
-            if total_raw is not None and fetched_raw >= int(total_raw):
-                break
-            if len(raw_authors) < returned_limit:
-                break
-            page += 1
+        for raw in raw_authors:
+            author_id = str(raw.get("id") or "")
+            name = str(raw.get("name") or "").strip()
+            if not author_id or not name:
+                continue
+            num_books = int(raw.get("numBooks") or 0)
+            authors.append(AbsAuthor(author_id=author_id, name=name, num_books=num_books))
 
         authors.sort(key=lambda author: author.name.casefold())
         return authors

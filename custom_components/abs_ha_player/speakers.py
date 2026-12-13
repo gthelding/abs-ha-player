@@ -20,11 +20,11 @@ def is_own_entity(hass: HomeAssistant, entity_id: str) -> bool:
 def validate_speaker(hass: HomeAssistant, entity_id: str | None) -> None:
     if not entity_id or not entity_id.startswith("media_player."):
         raise SpeakerValidationError(
-            f"Target Speaker is required and must be a media_player: {entity_id!r}"
+            f"Speaker is required and must be a media_player: {entity_id!r}"
         )
     state = hass.states.get(entity_id)
     if state is None:
-        raise SpeakerValidationError(f"Target Speaker not found: {entity_id}")
+        raise SpeakerValidationError(f"Speaker not found: {entity_id}")
     features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0) or 0)
     missing: list[str] = []
     if not (features & int(MediaPlayerEntityFeature.PLAY_MEDIA)):
@@ -33,7 +33,7 @@ def validate_speaker(hass: HomeAssistant, entity_id: str | None) -> None:
         missing.append("PAUSE")
     if missing:
         raise SpeakerValidationError(
-            f"Target Speaker {entity_id} does not support required features: {', '.join(missing)}"
+            f"Speaker {entity_id} does not support required features: {', '.join(missing)}"
         )
 
 

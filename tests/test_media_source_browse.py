@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from homeassistant.components import media_source
 from homeassistant.components.media_player import BrowseError, MediaClass
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -686,3 +687,97 @@ async def test_browse_rejects_disabled_libraries_ebooks_and_invalid_identifiers(
         await media_source.async_browse_media(
             hass, f"media-source://{DOMAIN}/continue/{entry.entry_id}"
         )
+
+
+@pytest.mark.parametrize("auth_status", [401, 403])
+@pytest.mark.parametrize(
+    "path_template",
+    [
+        "continue/{entry_id}",
+        "category/{entry_id}/lib-audiobooks/in_progress",
+        "item/{entry_id}/book-dune",
+        "library/{entry_id}/lib-podcasts",
+    ],
+)
+async def test_browse_auth_error_triggers_reauth(
+    hass: HomeAssistant,
+    fake_abs_server: FakeAbsServer,
+    fake_abs_router: FakeAbsRouter,
+    auth_status: int,
+    path_template: str,
+) -> None:
+    entry = await _setup_listener(hass, enabled_libraries=["lib-audiobooks", "lib-podcasts"])
+    fake_abs_server.auth_error_status = auth_status
+    fake_abs_server.revoke_key(GREG_API_KEY)
+
+    identifier = path_template.format(entry_id=entry.entry_id)
+    with pytest.raises(BrowseError):
+        await media_source.async_browse_media(hass, f"media-source://{DOMAIN}/{identifier}")
+    await hass.async_block_till_done()
+
+    reauth_flows = [
+        flow
+        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+        if flow["context"]["source"] == SOURCE_REAUTH
+    ]
+    assert len(reauth_flows) == 1
+
+
+async def test_series_fallback_preserves_sequence_order(
+    hass: HomeAssistant,
+    fake_abs_server: FakeAbsServer,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    fake_abs_server.omit_series_books = True
+    greg = fake_abs_server.users_by_key[GREG_API_KEY]
+    greg.items = [
+        FakeAbsItem(
+            id="book-ex-10",
+            library_id="lib-audiobooks",
+            title="Leviathan Falls",
+            series_id="ser-expanse",
+            series_name="The Expanse",
+            series_sequence="10",
+            duration=70000.0,
+            num_audio_files=10,
+        ),
+        FakeAbsItem(
+            id="book-ex-2",
+            library_id="lib-audiobooks",
+            title="Caliban's War",
+            series_id="ser-expanse",
+            series_name="The Expanse",
+            series_sequence="2",
+            duration=72000.0,
+            num_audio_files=11,
+        ),
+        FakeAbsItem(
+            id="book-ex-1",
+            library_id="lib-audiobooks",
+            title="Leviathan Wakes",
+            series_id="ser-expanse",
+            series_name="The Expanse",
+            series_sequence="1",
+            duration=75000.0,
+            num_audio_files=12,
+        ),
+    ]
+
+    entry = await _setup_listener(hass, enabled_libraries=["lib-audiobooks"])
+
+    series_books = await media_source.async_browse_media(
+        hass, f"media-source://{DOMAIN}/series/{entry.entry_id}/lib-audiobooks/ser-expanse"
+    )
+    books = series_books.children or []
+    assert [book.title for book in books] == [
+        "Leviathan Wakes",
+        "Caliban's War",
+        "Leviathan Falls",
+    ]
+    item_requests = [
+        req
+        for req in fake_abs_server.requests
+        if req.method == "GET" and req.url.path == "/api/libraries/lib-audiobooks/items"
+    ]
+    assert len(item_requests) == 1
+    assert item_requests[0].url.query.get("sort") == "sequence"
