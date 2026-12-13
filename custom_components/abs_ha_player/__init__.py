@@ -48,6 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
     )
 
     coordinator = get_playback_coordinator(hass)
+    coordinator.register_entry(entry.entry_id)
     entry.runtime_data = AbsRuntimeData(
         entry_id=entry.entry_id,
         server_url=client.base_url,
@@ -63,7 +64,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
-    await entry.runtime_data.coordinator.async_close_entry_sessions(entry.entry_id)
+    coordinator = entry.runtime_data.coordinator
+    await coordinator.async_close_entry_sessions(entry.entry_id)
+    coordinator.unregister_entry(entry.entry_id)
     return True
 
 

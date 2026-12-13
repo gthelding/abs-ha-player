@@ -16,7 +16,15 @@ from homeassistant.components.media_player import (
     MediaPlayerState,
 )
 from homeassistant.components.media_source.models import PlayMedia
-from homeassistant.const import ATTR_ENTITY_ID, ATTR_SUPPORTED_FEATURES
+from homeassistant.const import (
+    ATTR_DOMAIN,
+    ATTR_ENTITY_ID,
+    ATTR_SERVICE,
+    ATTR_SERVICE_DATA,
+    ATTR_SUPPORTED_FEATURES,
+    EVENT_CALL_SERVICE,
+    EVENT_HOMEASSISTANT_STOP,
+)
 from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
@@ -36,6 +44,7 @@ from .const import (
     DOMAIN,
     SEEK_THRESHOLD_SECONDS,
     SYNC_INTERVAL_SECONDS,
+    TRACK_END_TOLERANCE_SECONDS,
 )
 from .models import AbsAudioTrack, AbsChapter, AbsConfigEntry
 from .speakers import SpeakerValidationError, validate_speaker
@@ -66,6 +75,18 @@ def select_track_for_position(
     last_track = audio_tracks[-1]
     intra_offset = max(0.0, min(clamped - last_track.start_offset, last_track.duration))
     return last_track, intra_offset
+
+
+def _next_track(
+    audio_tracks: tuple[AbsAudioTrack, ...],
+    current: AbsAudioTrack,
+) -> AbsAudioTrack | None:
+    for idx, track in enumerate(audio_tracks):
+        if track.index == current.index:
+            if idx + 1 < len(audio_tracks):
+                return audio_tracks[idx + 1]
+            return None
+    return None
 
 
 def _parse_updated_at(value: Any) -> datetime | None:
@@ -132,11 +153,14 @@ class ActivePlaybackSession:
     read_only: bool = False
     sync_suppressed: bool = False
     has_started_playing: bool = False
+    has_observed_our_stream: bool = False
     has_observed_position: bool = False
     last_valid_local_position: float | None = None
     last_sync_at: datetime | None = None
     is_paused: bool = False
     reloading_track: bool = False
+    previous_stream_url: str | None = None
+    explicit_stop_requested: bool = False
     unsub_state: CALLBACK_TYPE | None = None
     unsub_timer: CALLBACK_TYPE | None = None
     extra_callbacks: list[Callable[[], Any]] = field(default_factory=list)
@@ -150,10 +174,113 @@ class ActivePlaybackSession:
             self.unsub_state = None
 
 
+type SessionListener = Callable[[ActivePlaybackSession | None], None]
+
+
 class PlaybackCoordinator:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._sessions_by_speaker: dict[str, ActivePlaybackSession] = {}
+        self._registered_entries: set[str] = set()
+        self._session_listeners: dict[str, list[SessionListener]] = {}
+        self._unsub_call_service: CALLBACK_TYPE | None = None
+        self._unsub_stop: CALLBACK_TYPE | None = None
+
+    def register_session_listener(
+        self,
+        speaker_entity_id: str,
+        listener: SessionListener,
+    ) -> CALLBACK_TYPE:
+        listeners = self._session_listeners.setdefault(speaker_entity_id, [])
+        listeners.append(listener)
+
+        @callback
+        def _unsub() -> None:
+            current = self._session_listeners.get(speaker_entity_id)
+            if current is None:
+                return
+            try:
+                current.remove(listener)
+            except ValueError:
+                return
+            if not current:
+                self._session_listeners.pop(speaker_entity_id, None)
+
+        return _unsub
+
+    def _notify_session_listeners(
+        self,
+        speaker_entity_id: str,
+        session: ActivePlaybackSession | None,
+    ) -> None:
+        for listener in list(self._session_listeners.get(speaker_entity_id, ())):
+            listener(session)
+
+    def _ensure_stop_listener(self) -> None:
+        if self._unsub_stop is not None:
+            return
+
+        async def _on_ha_stop(event: Event) -> None:
+            self._unsub_stop = None
+            await self.async_close_all_sessions()
+
+        self._unsub_stop = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP,
+            _on_ha_stop,
+        )
+
+    def _cleanup_stop_listener(self) -> None:
+        if self._unsub_stop is not None:
+            self._unsub_stop()
+            self._unsub_stop = None
+
+    def register_entry(self, entry_id: str) -> None:
+        self._registered_entries.add(entry_id)
+        self._ensure_stop_listener()
+
+    def unregister_entry(self, entry_id: str) -> None:
+        self._registered_entries.discard(entry_id)
+        if not self._registered_entries and not self._sessions_by_speaker:
+            self._cleanup_stop_listener()
+            self._maybe_cleanup_call_service_listener()
+
+    def _ensure_call_service_listener(self) -> None:
+        if self._unsub_call_service is not None:
+            return
+
+        @callback
+        def _is_media_stop_event(event_data: dict[str, Any]) -> bool:
+            return event_data.get(ATTR_DOMAIN) == "media_player" and event_data.get(
+                ATTR_SERVICE
+            ) in ("media_stop", "turn_off")
+
+        @callback
+        def _on_call_service(event: Event) -> None:
+            service_data = event.data.get(ATTR_SERVICE_DATA)
+            if not isinstance(service_data, dict):
+                return
+            raw_ids = service_data.get(ATTR_ENTITY_ID)
+            if isinstance(raw_ids, str):
+                entity_ids = (raw_ids,)
+            elif isinstance(raw_ids, list | tuple | set):
+                entity_ids = tuple(str(eid) for eid in raw_ids)
+            else:
+                return
+            for entity_id in entity_ids:
+                session = self._sessions_by_speaker.get(entity_id)
+                if session is not None:
+                    session.explicit_stop_requested = True
+
+        self._unsub_call_service = self.hass.bus.async_listen(
+            EVENT_CALL_SERVICE,
+            _on_call_service,
+            event_filter=_is_media_stop_event,
+        )
+
+    def _maybe_cleanup_call_service_listener(self) -> None:
+        if not self._sessions_by_speaker and self._unsub_call_service is not None:
+            self._unsub_call_service()
+            self._unsub_call_service = None
 
     def get_session_for_speaker(self, speaker_entity_id: str) -> ActivePlaybackSession | None:
         return self._sessions_by_speaker.get(speaker_entity_id)
@@ -184,6 +311,21 @@ class PlaybackCoordinator:
             raise PlaybackError(f"Invalid chapter index: {chapter_index}")
 
         client = entry.runtime_data.client
+        other_speaker_session = self.get_session_for_entry(entry.entry_id)
+        if (
+            other_speaker_session is not None
+            and other_speaker_session.speaker_entity_id != speaker_entity_id
+        ):
+            same_item_other = (
+                other_speaker_session.library_item_id == item_id
+                and other_speaker_session.episode_id == episode_id
+            )
+            await self.async_close_session(
+                other_speaker_session.speaker_entity_id,
+                write_progress=not (other_speaker_session.is_paused and same_item_other),
+                stop_speaker=True,
+            )
+
         existing = self._sessions_by_speaker.get(speaker_entity_id)
         if existing is not None:
             same_item = (
@@ -241,7 +383,10 @@ class PlaybackCoordinator:
             sync_suppressed=needs_seek,
         )
         self._sessions_by_speaker[speaker_entity_id] = active
+        self._ensure_stop_listener()
+        self._ensure_call_service_listener()
         self._attach_state_listener(active)
+        self._notify_session_listeners(speaker_entity_id, active)
         return active, PlayMedia(url=stream_url, mime_type=track.mime_type)
 
     def _attach_state_listener(self, session: ActivePlaybackSession) -> None:
@@ -314,6 +459,7 @@ class PlaybackCoordinator:
         session.pending_seek_offset = None
         session.sync_suppressed = False
         self._stop_sync_timer(session)
+        self._notify_session_listeners(session.speaker_entity_id, session)
 
     async def _async_sync_with_fallback(
         self,
@@ -386,11 +532,23 @@ class PlaybackCoordinator:
             else 0.0
         )
         session.last_sync_at = dt_util.as_utc(now)
+        self._notify_session_listeners(session.speaker_entity_id, session)
         await self._async_sync_with_fallback(
             session,
             current_time=pos,
             time_listened=time_listened,
         )
+
+    @staticmethod
+    def _is_external_takeover(session: ActivePlaybackSession, new_state: State) -> bool:
+        if not session.has_observed_our_stream and not session.has_started_playing:
+            return False
+        content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
+        if not isinstance(content_id, str) or not content_id:
+            return False
+        if content_id == session.stream_url:
+            return False
+        return not (session.reloading_track and content_id == session.previous_stream_url)
 
     @callback
     def _on_speaker_state_change(
@@ -405,14 +563,50 @@ class PlaybackCoordinator:
             return
 
         now = dt_util.utcnow()
+        content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
+        if content_id == session.stream_url:
+            session.has_observed_our_stream = True
+        elif self._is_external_takeover(session, new_state):
+            final_pos: float | None = None
+            if session.pending_seek_offset is None and not session.reloading_track:
+                final_pos = extract_whole_position(
+                    old_state,
+                    session.current_track,
+                    session.duration,
+                    now=now,
+                    extrapolate=True,
+                )
+            if final_pos is None and session.pending_seek_offset is None:
+                final_pos = session.last_valid_local_position
+            time_listened = (
+                max(0.0, (now - dt_util.as_utc(session.last_sync_at)).total_seconds())
+                if not session.read_only
+                and old_state is not None
+                and old_state.state == MediaPlayerState.PLAYING
+                and session.last_sync_at is not None
+                else 0.0
+            )
+            self._detach_session(session.speaker_entity_id)
+            self.hass.async_create_task(
+                self._async_close_detached_session(
+                    session,
+                    write_progress=not session.read_only and final_pos is not None,
+                    final_position=final_pos,
+                    time_listened=time_listened,
+                )
+            )
+            return
+
         new_status = new_state.state
 
         if new_status == MediaPlayerState.PLAYING:
+            session.explicit_stop_requested = False
             if session.reloading_track:
                 content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
                 if content_id is not None and content_id != session.stream_url:
                     return
                 session.reloading_track = False
+                session.previous_stream_url = None
                 if session.pending_seek_offset is None:
                     session.has_started_playing = True
                     session.is_paused = False
@@ -429,6 +623,7 @@ class PlaybackCoordinator:
                         session.last_valid_local_position = pos
                     session.last_sync_at = now
                     self._start_sync_timer(session)
+                    self._notify_session_listeners(session.speaker_entity_id, session)
                     return
 
             if (
@@ -439,6 +634,7 @@ class PlaybackCoordinator:
             ):
                 session.is_paused = False
                 if session.read_only:
+                    self._notify_session_listeners(session.speaker_entity_id, session)
                     return
                 session.sync_suppressed = True
                 local_pos = extract_whole_position(
@@ -490,6 +686,7 @@ class PlaybackCoordinator:
                 if session.last_sync_at is None:
                     session.last_sync_at = now
                 self._start_sync_timer(session)
+            self._notify_session_listeners(session.speaker_entity_id, session)
             return
 
         if new_status == MediaPlayerState.PAUSED:
@@ -500,6 +697,7 @@ class PlaybackCoordinator:
                 or session.sync_suppressed
                 or session.pending_seek_offset is not None
             ):
+                self._notify_session_listeners(session.speaker_entity_id, session)
                 return
             pos = extract_whole_position(
                 new_state,
@@ -531,6 +729,7 @@ class PlaybackCoordinator:
                 else 0.0
             )
             session.last_sync_at = None
+            self._notify_session_listeners(session.speaker_entity_id, session)
             self.hass.async_create_task(
                 self._async_sync_with_fallback(
                     session,
@@ -557,8 +756,6 @@ class PlaybackCoordinator:
                 )
                 if final_pos is None:
                     final_pos = session.last_valid_local_position
-            if final_pos is None and not session.read_only and not session.has_observed_position:
-                self._enter_read_only(session, "speaker never reported media_position")
             time_listened = (
                 max(0.0, (now - dt_util.as_utc(session.last_sync_at)).total_seconds())
                 if not session.read_only
@@ -567,19 +764,140 @@ class PlaybackCoordinator:
                 and session.last_sync_at is not None
                 else 0.0
             )
+            upcoming = self._detect_natural_track_end(
+                session,
+                old_state,
+                new_state,
+                final_pos=final_pos,
+            )
+            if upcoming is not None:
+                session.reloading_track = True
+                session.sync_suppressed = True
+                session.is_paused = False
+                self.hass.async_create_task(
+                    self._async_advance_to_next_track(
+                        session,
+                        upcoming,
+                        final_position=final_pos,
+                        time_listened=time_listened,
+                    )
+                )
+                return
+            if final_pos is None and not session.read_only and not session.has_observed_position:
+                self._enter_read_only(session, "speaker never reported media_position")
+            self._detach_session(session.speaker_entity_id)
             self.hass.async_create_task(
-                self.async_close_session(
-                    session.speaker_entity_id,
+                self._async_close_detached_session(
+                    session,
                     write_progress=not session.read_only and final_pos is not None,
                     final_position=final_pos,
                     time_listened=time_listened,
                 )
             )
 
+    @staticmethod
+    def _detect_natural_track_end(
+        session: ActivePlaybackSession,
+        old_state: State | None,
+        new_state: State,
+        *,
+        final_pos: float | None,
+    ) -> AbsAudioTrack | None:
+        if (
+            new_state.state != MediaPlayerState.IDLE
+            or old_state is None
+            or old_state.state != MediaPlayerState.PLAYING
+            or session.is_paused
+            or session.explicit_stop_requested
+            or session.pending_seek_offset is not None
+            or session.current_track.duration <= 0
+            or final_pos is None
+        ):
+            return None
+        upcoming = _next_track(session.audio_tracks, session.current_track)
+        if upcoming is None:
+            return None
+        track_end = session.current_track.start_offset + session.current_track.duration
+        tolerance = min(TRACK_END_TOLERANCE_SECONDS, session.current_track.duration / 2)
+        if final_pos >= track_end - tolerance:
+            return upcoming
+        return None
+
+    async def _async_advance_to_next_track(
+        self,
+        session: ActivePlaybackSession,
+        next_track: AbsAudioTrack,
+        *,
+        final_position: float | None,
+        time_listened: float,
+    ) -> None:
+        if self._sessions_by_speaker.get(session.speaker_entity_id) is not session:
+            return
+        if not session.read_only and final_position is not None:
+            session.last_valid_local_position = final_position
+            session.last_sync_at = dt_util.utcnow()
+            await self._async_sync_with_fallback(
+                session,
+                current_time=final_position,
+                time_listened=time_listened,
+            )
+            if self._sessions_by_speaker.get(session.speaker_entity_id) is not session:
+                return
+
+        new_url = session.client.stream_url(session.session_id, next_track.index)
+        session.previous_stream_url = session.stream_url
+        session.current_track = next_track
+        session.stream_url = new_url
+        session.pending_seek_offset = None
+        session.reloading_track = True
+        session.sync_suppressed = True
+        session.is_paused = False
+        session.last_valid_local_position = next_track.start_offset
+        self._notify_session_listeners(session.speaker_entity_id, session)
+        try:
+            await self.hass.services.async_call(
+                "media_player",
+                "play_media",
+                {
+                    ATTR_ENTITY_ID: session.speaker_entity_id,
+                    ATTR_MEDIA_CONTENT_ID: new_url,
+                    ATTR_MEDIA_CONTENT_TYPE: next_track.mime_type,
+                },
+                blocking=True,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning(
+                "Failed to advance %s to track %s: %s",
+                session.speaker_entity_id,
+                next_track.index,
+                err,
+            )
+            await self.async_close_session(
+                session.speaker_entity_id,
+                write_progress=not session.read_only and final_position is not None,
+                final_position=final_position,
+                time_listened=0.0,
+            )
+            return
+
+        if (
+            self._sessions_by_speaker.get(session.speaker_entity_id) is session
+            and session.reloading_track
+        ):
+            current_state = self.hass.states.get(session.speaker_entity_id)
+            if current_state is not None and current_state.state == MediaPlayerState.PLAYING:
+                session.reloading_track = False
+                session.previous_stream_url = None
+                session.sync_suppressed = False
+                session.last_sync_at = dt_util.utcnow()
+                self._start_sync_timer(session)
+
     async def _async_perform_pending_seek(
         self,
         session: ActivePlaybackSession,
         seek_offset: float,
+        *,
+        sync_if_paused: bool = False,
     ) -> None:
         if self._sessions_by_speaker.get(session.speaker_entity_id) is not session:
             return
@@ -602,19 +920,35 @@ class PlaybackCoordinator:
 
         now = dt_util.utcnow()
         current_state = self.hass.states.get(session.speaker_entity_id)
+        is_paused = current_state is not None and current_state.state == MediaPlayerState.PAUSED
         pos = extract_whole_position(
             current_state,
             session.current_track,
             session.duration,
             now=now,
-            extrapolate=True,
+            extrapolate=not is_paused,
         )
         if pos is not None:
             session.has_observed_position = True
             session.last_valid_local_position = pos
         session.sync_suppressed = False
+        if is_paused:
+            session.is_paused = True
+            session.last_sync_at = None
+            self._stop_sync_timer(session)
+            if sync_if_paused and not session.read_only and pos is not None:
+                await self._async_sync_with_fallback(
+                    session,
+                    current_time=pos,
+                    time_listened=0.0,
+                )
+            self._notify_session_listeners(session.speaker_entity_id, session)
+            return
+
+        session.is_paused = False
         session.last_sync_at = now
         self._start_sync_timer(session)
+        self._notify_session_listeners(session.speaker_entity_id, session)
 
     async def _async_handle_direct_unpause(
         self,
@@ -655,14 +989,27 @@ class PlaybackCoordinator:
             session.sync_suppressed = False
             session.last_sync_at = dt_util.utcnow()
             self._start_sync_timer(session)
+            self._notify_session_listeners(session.speaker_entity_id, session)
             return
 
         await self.async_reconcile_to_position(session, remote_position)
+
+    async def async_seek(self, speaker_entity_id: str, position: float) -> None:
+        session = self._sessions_by_speaker.get(speaker_entity_id)
+        if session is None:
+            return
+        target = max(0.0, position)
+        if session.duration > 0:
+            target = min(target, session.duration)
+        self._stop_sync_timer(session)
+        await self.async_reconcile_to_position(session, target, sync_if_paused=True)
 
     async def async_reconcile_to_position(
         self,
         session: ActivePlaybackSession,
         target_position: float,
+        *,
+        sync_if_paused: bool = False,
     ) -> None:
         if self._sessions_by_speaker.get(session.speaker_entity_id) is not session:
             return
@@ -677,16 +1024,21 @@ class PlaybackCoordinator:
                     f"speaker does not support SEEK to reconcile position {target_position:.1f}s",
                 )
                 return
-            await self._async_perform_pending_seek(session, intra_offset)
+            session.sync_suppressed = True
+            await self._async_perform_pending_seek(
+                session, intra_offset, sync_if_paused=sync_if_paused
+            )
             return
 
         new_url = session.client.stream_url(session.session_id, target_track.index)
         needs_seek = intra_offset > SEEK_THRESHOLD_SECONDS
+        session.previous_stream_url = session.stream_url
         session.current_track = target_track
         session.stream_url = new_url
         session.pending_seek_offset = intra_offset if needs_seek else None
         session.reloading_track = True
         session.sync_suppressed = True
+        self._notify_session_listeners(session.speaker_entity_id, session)
         try:
             await self.hass.services.async_call(
                 "media_player",
@@ -709,6 +1061,7 @@ class PlaybackCoordinator:
             current_state = self.hass.states.get(session.speaker_entity_id)
             if current_state is not None and current_state.state == MediaPlayerState.PLAYING:
                 session.reloading_track = False
+                session.previous_stream_url = None
                 if session.pending_seek_offset is not None:
                     seek_offset = session.pending_seek_offset
                     session.pending_seek_offset = None
@@ -732,26 +1085,64 @@ class PlaybackCoordinator:
         except AbsClientError as err:
             _LOGGER.warning("Failed to close ABS session %s: %s", session_id, err)
 
-    async def async_close_session(
+    def _capture_live_position_and_elapsed(
         self,
-        speaker_entity_id: str,
+        session: ActivePlaybackSession,
         *,
-        write_progress: bool = True,
-        final_position: float | None = None,
-        time_listened: float = 0.0,
-    ) -> None:
+        now: datetime | None = None,
+    ) -> tuple[float | None, float]:
+        if session.pending_seek_offset is not None:
+            return None, 0.0
+        current_now = now or dt_util.utcnow()
+        state = self.hass.states.get(session.speaker_entity_id)
+        pos = extract_whole_position(
+            state,
+            session.current_track,
+            session.duration,
+            now=current_now,
+            extrapolate=True,
+        )
+        if pos is None:
+            pos = session.last_valid_local_position
+        time_listened = (
+            max(
+                0.0,
+                (
+                    dt_util.as_utc(current_now) - dt_util.as_utc(session.last_sync_at)
+                ).total_seconds(),
+            )
+            if not session.read_only
+            and state is not None
+            and state.state == MediaPlayerState.PLAYING
+            and session.last_sync_at is not None
+            else 0.0
+        )
+        return pos, time_listened
+
+    def _detach_session(self, speaker_entity_id: str) -> ActivePlaybackSession | None:
         session = self._sessions_by_speaker.pop(speaker_entity_id, None)
         if session is None:
-            return
+            return None
+        self._maybe_cleanup_call_service_listener()
         session.cancel_timers_and_listeners()
-        pos = final_position if final_position is not None else session.last_valid_local_position
-        if not write_progress or session.read_only or pos is None:
+        self._notify_session_listeners(speaker_entity_id, None)
+        return session
+
+    async def _async_close_detached_session(
+        self,
+        session: ActivePlaybackSession,
+        *,
+        write_progress: bool,
+        final_position: float | None,
+        time_listened: float,
+    ) -> None:
+        if not write_progress or session.read_only or final_position is None:
             await self._async_close_empty(session.client, session.session_id)
             return
         try:
             await session.client.async_close_session(
                 session.session_id,
-                current_time=pos,
+                current_time=final_position,
                 time_listened=time_listened,
                 duration=session.duration,
             )
@@ -759,7 +1150,7 @@ class PlaybackCoordinator:
             try:
                 await session.client.async_patch_progress(
                     session.library_item_id,
-                    current_time=pos,
+                    current_time=final_position,
                     duration=session.duration,
                     is_finished=False,
                     episode_id=session.episode_id,
@@ -771,6 +1162,47 @@ class PlaybackCoordinator:
         except AbsClientError as err:
             _LOGGER.warning("Failed to close ABS session %s: %s", session.session_id, err)
 
+    async def async_close_session(
+        self,
+        speaker_entity_id: str,
+        *,
+        write_progress: bool = True,
+        final_position: float | None = None,
+        time_listened: float | None = None,
+        stop_speaker: bool = False,
+    ) -> None:
+        session = self._sessions_by_speaker.get(speaker_entity_id)
+        if session is None:
+            return
+        if final_position is None and write_progress:
+            pos, live_elapsed = self._capture_live_position_and_elapsed(session)
+            elapsed = live_elapsed if time_listened is None else time_listened
+        else:
+            pos = final_position
+            elapsed = 0.0 if time_listened is None else time_listened
+
+        self._detach_session(speaker_entity_id)
+
+        if stop_speaker:
+            try:
+                await self.hass.services.async_call(
+                    "media_player",
+                    "media_stop",
+                    {ATTR_ENTITY_ID: speaker_entity_id},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning(
+                    "Failed to stop speaker %s during handoff: %s", speaker_entity_id, err
+                )
+
+        await self._async_close_detached_session(
+            session,
+            write_progress=write_progress,
+            final_position=pos,
+            time_listened=elapsed,
+        )
+
     async def async_close_entry_sessions(self, entry_id: str) -> None:
         speaker_ids = [
             speaker_id
@@ -778,6 +1210,10 @@ class PlaybackCoordinator:
             if session.entry_id == entry_id
         ]
         for speaker_id in speaker_ids:
+            await self.async_close_session(speaker_id, write_progress=True)
+
+    async def async_close_all_sessions(self) -> None:
+        for speaker_id in list(self._sessions_by_speaker):
             await self.async_close_session(speaker_id, write_progress=True)
 
 

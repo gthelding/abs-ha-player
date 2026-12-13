@@ -223,6 +223,28 @@ class FakeSpeaker:
     def timeout_to_idle(self) -> None:
         self.stop(target_state=MediaPlayerState.IDLE)
 
+    def finish_track(self) -> None:
+        self.stop(target_state=MediaPlayerState.IDLE)
+
+    def take_over(
+        self,
+        media_content_id: str,
+        *,
+        media_content_type: str = "music",
+        state: str = MediaPlayerState.PLAYING,
+        media_position: float | None = 0.0,
+    ) -> None:
+        self.media_content_id = media_content_id
+        self.media_content_type = media_content_type
+        self.state = state
+        if self.omit_position or media_position is None:
+            self.media_position = None
+            self.media_position_updated_at = None
+        else:
+            self.media_position = media_position
+            self.media_position_updated_at = dt_util.utcnow()
+        self.write_state()
+
 
 class FakeSpeakerHub:
     def __init__(self, hass: HomeAssistant) -> None:
