@@ -44,13 +44,17 @@ async def test_media_source_root_flattens_for_single_listener_and_filters_librar
     assert root.can_expand is True
     assert root.can_play is False
     children = root.children or []
-    assert [child.title for child in children] == ["Audiobooks"]
-    assert children[0].media_content_id == (
-        f"media-source://{DOMAIN}/library/{entry.entry_id}/lib-audiobooks"
-    )
+    assert [child.title for child in children] == ["Continue Listening", "Audiobooks"]
+    assert children[0].media_content_id == f"media-source://{DOMAIN}/continue/{entry.entry_id}"
     assert children[0].media_class == MediaClass.DIRECTORY
     assert children[0].can_expand is True
     assert children[0].can_play is False
+    assert children[1].media_content_id == (
+        f"media-source://{DOMAIN}/library/{entry.entry_id}/lib-audiobooks"
+    )
+    assert children[1].media_class == MediaClass.DIRECTORY
+    assert children[1].can_expand is True
+    assert children[1].can_play is False
 
     options_flow = await hass.config_entries.options.async_init(entry.entry_id)
     await hass.config_entries.options.async_configure(
@@ -64,6 +68,7 @@ async def test_media_source_root_flattens_for_single_listener_and_filters_librar
 
     updated_root = await media_source.async_browse_media(hass, f"media-source://{DOMAIN}")
     assert [child.title for child in (updated_root.children or [])] == [
+        "Continue Listening",
         "Audiobooks",
         "Podcasts",
     ]
@@ -116,16 +121,25 @@ async def test_media_source_root_groups_by_listener_when_multiple_entries_loaded
     ]
 
     greg_browse = await media_source.async_browse_media(hass, listener_nodes[0].media_content_id)
-    assert [child.title for child in (greg_browse.children or [])] == ["Podcasts"]
+    assert [child.title for child in (greg_browse.children or [])] == [
+        "Continue Listening",
+        "Podcasts",
+    ]
 
     sarah_browse = await media_source.async_browse_media(hass, listener_nodes[1].media_content_id)
-    assert [child.title for child in (sarah_browse.children or [])] == ["Sarah's Audiobooks"]
+    assert [child.title for child in (sarah_browse.children or [])] == [
+        "Continue Listening",
+        "Sarah's Audiobooks",
+    ]
 
     assert await hass.config_entries.async_unload(sarah_entry.entry_id)
     await hass.async_block_till_done()
 
     flattened_root = await media_source.async_browse_media(hass, f"media-source://{DOMAIN}")
-    assert [child.title for child in (flattened_root.children or [])] == ["Podcasts"]
+    assert [child.title for child in (flattened_root.children or [])] == [
+        "Continue Listening",
+        "Podcasts",
+    ]
 
 
 async def test_media_source_unknown_identifier_raises_browse_error(
