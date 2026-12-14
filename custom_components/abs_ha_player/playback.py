@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
     EVENT_CALL_SERVICE,
     EVENT_HOMEASSISTANT_STOP,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
 from homeassistant.core import (
     CALLBACK_TYPE,
@@ -41,10 +44,15 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .api import AbsApiClient, AbsAuthError, AbsClientError, AbsNotFoundError
 from .const import (
+    ACTIVE_SESSIONS_STORAGE_KEY,
+    ACTIVE_SESSIONS_STORAGE_VERSION,
+    ADOPTION_MAX_AGE_SECONDS,
+    ADOPTION_WAIT_TIMEOUT_SECONDS,
     AGREEMENT_TOLERANCE_SECONDS,
     DATA_COORDINATOR,
     DOMAIN,
@@ -65,6 +73,19 @@ STOPPED_STATES = frozenset(
         MediaPlayerState.IDLE,
         MediaPlayerState.OFF,
         "standby",
+    }
+)
+ADOPTABLE_STATES = frozenset(
+    {
+        MediaPlayerState.PLAYING,
+        MediaPlayerState.PAUSED,
+        MediaPlayerState.BUFFERING,
+    }
+)
+PENDING_SPEAKER_STATES = frozenset(
+    {
+        STATE_UNAVAILABLE,
+        STATE_UNKNOWN,
     }
 )
 
@@ -275,6 +296,92 @@ class ActivePlaybackSession:
 type SessionListener = Callable[[ActivePlaybackSession | None], None]
 
 
+@dataclass(slots=True)
+class PersistedSessionRecord:
+    entry_id: str
+    speaker_entity_id: str
+    library_item_id: str
+    episode_id: str | None
+    stream_url: str
+    track_index: int
+    seek_position_base: float
+    last_valid_local_position: float | None
+    read_only: bool
+    saved_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "speaker_entity_id": self.speaker_entity_id,
+            "library_item_id": self.library_item_id,
+            "episode_id": self.episode_id,
+            "stream_url": self.stream_url,
+            "track_index": self.track_index,
+            "seek_position_base": self.seek_position_base,
+            "last_valid_local_position": self.last_valid_local_position,
+            "read_only": self.read_only,
+            "saved_at": dt_util.as_utc(self.saved_at).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> PersistedSessionRecord | None:
+        if not isinstance(raw, dict):
+            return None
+        entry_id = str(raw.get("entry_id") or "")
+        speaker_entity_id = str(raw.get("speaker_entity_id") or "")
+        library_item_id = str(raw.get("library_item_id") or "")
+        stream_url = str(raw.get("stream_url") or "")
+        saved_at = _parse_updated_at(raw.get("saved_at"))
+        if (
+            not entry_id
+            or not speaker_entity_id
+            or not library_item_id
+            or not stream_url
+            or saved_at is None
+        ):
+            return None
+        raw_episode = raw.get("episode_id")
+        episode_id = str(raw_episode) if raw_episode else None
+        raw_pos = raw.get("last_valid_local_position")
+        last_pos = (
+            max(0.0, float(raw_pos))
+            if isinstance(raw_pos, int | float) and not isinstance(raw_pos, bool)
+            else None
+        )
+        try:
+            track_index = max(1, int(raw.get("track_index") or 1))
+            seek_base = max(0.0, float(raw.get("seek_position_base") or 0.0))
+        except TypeError, ValueError:
+            return None
+        return cls(
+            entry_id=entry_id,
+            speaker_entity_id=speaker_entity_id,
+            library_item_id=library_item_id,
+            episode_id=episode_id,
+            stream_url=stream_url,
+            track_index=track_index,
+            seek_position_base=seek_base,
+            last_valid_local_position=last_pos,
+            read_only=bool(raw.get("read_only", False)),
+            saved_at=saved_at,
+        )
+
+
+@dataclass(slots=True)
+class PendingAdoption:
+    record: PersistedSessionRecord
+    unsub_state: CALLBACK_TYPE | None = None
+    unsub_timeout: CALLBACK_TYPE | None = None
+
+    def cancel(self) -> None:
+        if self.unsub_state is not None:
+            self.unsub_state()
+            self.unsub_state = None
+        if self.unsub_timeout is not None:
+            self.unsub_timeout()
+            self.unsub_timeout = None
+
+
 class PlaybackCoordinator:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
@@ -283,6 +390,15 @@ class PlaybackCoordinator:
         self._session_listeners: dict[str, list[SessionListener]] = {}
         self._unsub_call_service: CALLBACK_TYPE | None = None
         self._unsub_stop: CALLBACK_TYPE | None = None
+        self._store: Store[dict[str, Any]] = Store(
+            hass,
+            ACTIVE_SESSIONS_STORAGE_VERSION,
+            ACTIVE_SESSIONS_STORAGE_KEY,
+        )
+        self._store_loaded = False
+        self._store_lock = asyncio.Lock()
+        self._persisted_records: dict[str, PersistedSessionRecord] = {}
+        self._pending_adoptions: dict[str, PendingAdoption] = {}
 
     def _maybe_trigger_reauth(self, entry_id: str, err: AbsClientError) -> None:
         if isinstance(err, AbsAuthError):
@@ -343,10 +459,350 @@ class PlaybackCoordinator:
         self._ensure_stop_listener()
 
     def unregister_entry(self, entry_id: str) -> None:
+        self._cancel_entry_pending_adoptions(entry_id)
         self._registered_entries.discard(entry_id)
         if not self._registered_entries and not self._sessions_by_speaker:
             self._cleanup_stop_listener()
             self._maybe_cleanup_call_service_listener()
+
+    async def _async_ensure_store_loaded(self) -> None:
+        if self._store_loaded:
+            return
+        async with self._store_lock:
+            if self._store_loaded:
+                return
+            try:
+                raw_data = await self._store.async_load()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Failed to load persisted ABS playback sessions: %s", err)
+                raw_data = None
+            if isinstance(raw_data, dict):
+                raw_sessions = raw_data.get("sessions")
+                if isinstance(raw_sessions, list):
+                    for item in raw_sessions:
+                        parsed = PersistedSessionRecord.from_dict(item)
+                        if (
+                            parsed is not None
+                            and parsed.speaker_entity_id not in self._persisted_records
+                        ):
+                            self._persisted_records[parsed.speaker_entity_id] = parsed
+            self._store_loaded = True
+
+    async def _async_save_persisted_records(self) -> None:
+        async with self._store_lock:
+            payload = {
+                "sessions": [record.to_dict() for record in self._persisted_records.values()]
+            }
+            try:
+                await self._store.async_save(payload)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Failed to save persisted ABS playback sessions: %s", err)
+
+    def _should_persist_for_adoption(self, session: ActivePlaybackSession) -> bool:
+        if not session.has_started_playing:
+            return False
+        if session.is_paused and session.speaker_idled_on_pause:
+            return False
+        state = self.hass.states.get(session.speaker_entity_id)
+        if state is None or state.state not in ADOPTABLE_STATES:
+            return False
+        content_id = state.attributes.get(ATTR_MEDIA_CONTENT_ID)
+        if _matches_stream_url(content_id, session.stream_url):
+            return True
+        return bool(
+            session.reloading_track and _matches_stream_url(content_id, session.previous_stream_url)
+        )
+
+    @staticmethod
+    def _build_persisted_record(
+        session: ActivePlaybackSession,
+        position: float | None,
+        now: datetime,
+    ) -> PersistedSessionRecord:
+        return PersistedSessionRecord(
+            entry_id=session.entry_id,
+            speaker_entity_id=session.speaker_entity_id,
+            library_item_id=session.library_item_id,
+            episode_id=session.episode_id,
+            stream_url=session.stream_url,
+            track_index=session.current_track.index,
+            seek_position_base=session.seek_position_base,
+            last_valid_local_position=(
+                position if position is not None else session.last_valid_local_position
+            ),
+            read_only=session.read_only,
+            saved_at=dt_util.as_utc(now),
+        )
+
+    def _schedule_persist_snapshot(self, session: ActivePlaybackSession) -> None:
+        if self._sessions_by_speaker.get(session.speaker_entity_id) is not session:
+            return
+        if not self._should_persist_for_adoption(session):
+            return
+        self._persisted_records[session.speaker_entity_id] = self._build_persisted_record(
+            session,
+            session.last_valid_local_position,
+            dt_util.utcnow(),
+        )
+        self.hass.async_create_task(self._async_save_persisted_records())
+
+    def _cancel_pending_adoption(
+        self,
+        speaker_entity_id: str,
+        *,
+        remove_persisted: bool = False,
+    ) -> None:
+        pending = self._pending_adoptions.pop(speaker_entity_id, None)
+        if pending is not None:
+            pending.cancel()
+        if remove_persisted and speaker_entity_id in self._persisted_records:
+            self._persisted_records.pop(speaker_entity_id, None)
+            self.hass.async_create_task(self._async_save_persisted_records())
+
+    def _cancel_entry_pending_adoptions(self, entry_id: str) -> None:
+        matching = [
+            speaker_id
+            for speaker_id, pending in self._pending_adoptions.items()
+            if pending.record.entry_id == entry_id
+        ]
+        for speaker_id in matching:
+            pending = self._pending_adoptions.pop(speaker_id, None)
+            if pending is not None:
+                pending.cancel()
+
+    def _cancel_all_pending_adoptions(self) -> None:
+        for speaker_id in list(self._pending_adoptions):
+            pending = self._pending_adoptions.pop(speaker_id, None)
+            if pending is not None:
+                pending.cancel()
+
+    async def async_discard_entry_persisted_sessions(self, entry_id: str) -> None:
+        await self._async_ensure_store_loaded()
+        self._cancel_entry_pending_adoptions(entry_id)
+        removed = False
+        for speaker_id in [
+            sid for sid, record in self._persisted_records.items() if record.entry_id == entry_id
+        ]:
+            self._persisted_records.pop(speaker_id, None)
+            removed = True
+        if removed:
+            await self._async_save_persisted_records()
+
+    async def async_restore_entry_sessions(self, entry: AbsConfigEntry) -> None:
+        await self._async_ensure_store_loaded()
+        now = dt_util.utcnow()
+        records = [
+            record
+            for record in list(self._persisted_records.values())
+            if record.entry_id == entry.entry_id
+        ]
+        if not records:
+            return
+        dirty = False
+        for record in records:
+            if self._sessions_by_speaker.get(record.speaker_entity_id) is not None:
+                continue
+            age = max(0.0, (now - dt_util.as_utc(record.saved_at)).total_seconds())
+            if age > ADOPTION_MAX_AGE_SECONDS:
+                self._persisted_records.pop(record.speaker_entity_id, None)
+                dirty = True
+                continue
+            state = self.hass.states.get(record.speaker_entity_id)
+            if state is None or state.state in PENDING_SPEAKER_STATES:
+                self._register_pending_adoption(entry, record)
+            else:
+                await self._async_evaluate_adoption_state(entry, record, state)
+        if dirty:
+            await self._async_save_persisted_records()
+
+    def _register_pending_adoption(
+        self,
+        entry: AbsConfigEntry,
+        record: PersistedSessionRecord,
+    ) -> None:
+        self._cancel_pending_adoption(record.speaker_entity_id, remove_persisted=False)
+        pending = PendingAdoption(record=record)
+
+        @callback
+        def _on_speaker_available(event: Event[EventStateChangedData]) -> None:
+            new_state = event.data.get("new_state")
+            if new_state is None or new_state.state in PENDING_SPEAKER_STATES:
+                return
+            if self._pending_adoptions.get(record.speaker_entity_id) is not pending:
+                return
+            self._pending_adoptions.pop(record.speaker_entity_id, None)
+            pending.cancel()
+            self.hass.async_create_task(
+                self._async_evaluate_adoption_state(entry, record, new_state)
+            )
+
+        @callback
+        def _on_adoption_timeout(_now: datetime) -> None:
+            if self._pending_adoptions.get(record.speaker_entity_id) is not pending:
+                return
+            self._pending_adoptions.pop(record.speaker_entity_id, None)
+            pending.unsub_timeout = None
+            pending.cancel()
+            if self._persisted_records.pop(record.speaker_entity_id, None) is not None:
+                self.hass.async_create_task(self._async_save_persisted_records())
+
+        pending.unsub_state = async_track_state_change_event(
+            self.hass,
+            [record.speaker_entity_id],
+            _on_speaker_available,
+        )
+        pending.unsub_timeout = async_call_later(
+            self.hass,
+            ADOPTION_WAIT_TIMEOUT_SECONDS,
+            _on_adoption_timeout,
+        )
+        self._pending_adoptions[record.speaker_entity_id] = pending
+
+    async def _async_evaluate_adoption_state(
+        self,
+        entry: AbsConfigEntry,
+        record: PersistedSessionRecord,
+        state: State,
+    ) -> None:
+        if entry.entry_id not in self._registered_entries:
+            return
+        if self._sessions_by_speaker.get(record.speaker_entity_id) is not None:
+            return
+        content_id = state.attributes.get(ATTR_MEDIA_CONTENT_ID)
+        if state.state not in ADOPTABLE_STATES or not _matches_stream_url(
+            content_id, record.stream_url
+        ):
+            if self._persisted_records.pop(record.speaker_entity_id, None) is not None:
+                await self._async_save_persisted_records()
+            if state.state in STOPPED_STATES and _matches_stream_url(content_id, record.stream_url):
+                await self._async_clear_closed_session_playlist(
+                    record.speaker_entity_id, record.stream_url
+                )
+            return
+
+        client = entry.runtime_data.client
+        try:
+            session_data = await client.async_start_playback_session(
+                record.library_item_id,
+                episode_id=record.episode_id,
+                device_id=f"abs-ha-player-{entry.entry_id}-{record.speaker_entity_id}",
+            )
+        except AbsClientError as err:
+            self._maybe_trigger_reauth(entry.entry_id, err)
+            _LOGGER.warning(
+                "Failed to re-adopt ABS stream on %s for %s: %s",
+                record.speaker_entity_id,
+                record.library_item_id,
+                err,
+            )
+            return
+
+        if (
+            entry.entry_id not in self._registered_entries
+            or self._sessions_by_speaker.get(record.speaker_entity_id) is not None
+        ):
+            await self._async_close_empty(client, entry.entry_id, session_data.session_id)
+            return
+
+        live_state = self.hass.states.get(record.speaker_entity_id)
+        if (
+            live_state is None
+            or live_state.state not in ADOPTABLE_STATES
+            or not _matches_stream_url(
+                live_state.attributes.get(ATTR_MEDIA_CONTENT_ID), record.stream_url
+            )
+        ):
+            await self._async_close_empty(client, entry.entry_id, session_data.session_id)
+            if self._persisted_records.pop(record.speaker_entity_id, None) is not None:
+                await self._async_save_persisted_records()
+            return
+
+        current_track = next(
+            (track for track in session_data.audio_tracks if track.index == record.track_index),
+            session_data.audio_tracks[0],
+        )
+        now = dt_util.utcnow()
+        is_playing = live_state.state == MediaPlayerState.PLAYING
+        is_paused = live_state.state == MediaPlayerState.PAUSED
+        pos = extract_whole_position(
+            live_state,
+            current_track,
+            session_data.duration,
+            now=now,
+            extrapolate=is_playing,
+            position_offset=record.seek_position_base,
+        )
+        read_only = record.read_only
+        if (
+            pos is not None
+            and record.last_valid_local_position is not None
+            and pos + AGREEMENT_TOLERANCE_SECONDS < record.last_valid_local_position
+        ):
+            read_only = True
+            _LOGGER.warning(
+                "Entering Read-Only Playback on re-adopted %s for %s: "
+                "speaker position %.1fs behind saved %.1fs",
+                record.speaker_entity_id,
+                record.library_item_id,
+                pos,
+                record.last_valid_local_position,
+            )
+        if pos is None:
+            pos = record.last_valid_local_position
+
+        active = ActivePlaybackSession(
+            entry_id=entry.entry_id,
+            speaker_entity_id=record.speaker_entity_id,
+            client=client,
+            session_id=session_data.session_id,
+            library_item_id=session_data.library_item_id,
+            episode_id=session_data.episode_id,
+            media_type=session_data.media_type,
+            display_title=session_data.display_title,
+            display_author=session_data.display_author,
+            duration=session_data.duration,
+            audio_tracks=session_data.audio_tracks,
+            chapters=session_data.chapters,
+            current_track=current_track,
+            stream_url=record.stream_url,
+            last_seek_offset=(
+                record.seek_position_base if record.seek_position_base > 0.0 else None
+            ),
+            seek_position_base=record.seek_position_base,
+            read_only=read_only,
+            has_started_playing=True,
+            has_observed_our_stream=True,
+            has_observed_position=pos is not None,
+            last_valid_local_position=pos,
+            last_sync_at=now if is_playing and not read_only else None,
+            is_paused=is_paused,
+            pause_synced=is_paused,
+        )
+        self._sessions_by_speaker[record.speaker_entity_id] = active
+        self._ensure_stop_listener()
+        self._ensure_call_service_listener()
+        self._attach_state_listener(active)
+        if is_playing and not active.read_only:
+            self._start_sync_timer(active)
+        self._persisted_records[record.speaker_entity_id] = self._build_persisted_record(
+            active, pos, now
+        )
+        await self._async_save_persisted_records()
+        self._notify_session_listeners(record.speaker_entity_id, active)
+
+        if is_playing and not active.read_only and pos is not None:
+            elapsed = max(
+                0.0,
+                min(
+                    (now - dt_util.as_utc(record.saved_at)).total_seconds(),
+                    ADOPTION_MAX_AGE_SECONDS,
+                ),
+            )
+            await self._async_sync_with_fallback(
+                active,
+                current_time=pos,
+                time_listened=elapsed,
+            )
 
     def _ensure_call_service_listener(self) -> None:
         if self._unsub_call_service is not None:
@@ -421,6 +877,7 @@ class PlaybackCoordinator:
             raise PlaybackError(str(err)) from err
 
         assert speaker_entity_id is not None
+        self._cancel_pending_adoption(speaker_entity_id, remove_persisted=True)
 
         if chapter_index is not None and chapter_index < 0:
             raise PlaybackError(f"Invalid chapter index: {chapter_index}")
@@ -789,6 +1246,7 @@ class PlaybackCoordinator:
         session.last_valid_local_position = pos
         time_listened = _elapsed_time_listened(session, now)
         session.last_sync_at = dt_util.as_utc(now)
+        self._schedule_persist_snapshot(session)
         self._notify_session_listeners(session.speaker_entity_id, session)
         await self._async_sync_with_fallback(
             session,
@@ -987,9 +1445,6 @@ class PlaybackCoordinator:
         time_listened = _elapsed_time_listened(session, now, state=old_state, require_playing=True)
         self._detach_session(session.speaker_entity_id)
         self.hass.async_create_task(
-            self._async_clear_closed_session_playlist(session.speaker_entity_id, session.stream_url)
-        )
-        self.hass.async_create_task(
             self._async_close_detached_session(
                 session,
                 write_progress=not session.read_only and final_pos is not None,
@@ -1033,6 +1488,7 @@ class PlaybackCoordinator:
                     session.last_valid_local_position = pos
                 session.last_sync_at = now
                 self._start_sync_timer(session)
+                self._schedule_persist_snapshot(session)
                 self._notify_session_listeners(session.speaker_entity_id, session)
                 return
 
@@ -1059,6 +1515,7 @@ class PlaybackCoordinator:
                 session.last_valid_local_position = pos
                 session.last_sync_at = now
                 self._start_sync_timer(session)
+                self._schedule_persist_snapshot(session)
             self._notify_session_listeners(session.speaker_entity_id, session)
             return
 
@@ -1150,6 +1607,7 @@ class PlaybackCoordinator:
             if session.last_sync_at is None:
                 session.last_sync_at = now
             self._start_sync_timer(session)
+        self._schedule_persist_snapshot(session)
         self._notify_session_listeners(session.speaker_entity_id, session)
 
     def _handle_paused_state(
@@ -1167,6 +1625,8 @@ class PlaybackCoordinator:
         session.is_paused = True
         session.pause_synced = False
         if from_idle_on_pause:
+            if self._persisted_records.pop(session.speaker_entity_id, None) is not None:
+                self.hass.async_create_task(self._async_save_persisted_records())
             self.hass.async_create_task(self._async_clear_paused_idle_playlist(session))
         if (
             session.read_only
@@ -1755,7 +2215,11 @@ class PlaybackCoordinator:
         target_track, intra_offset = select_track_for_position(
             session.audio_tracks, remote_position
         )
-        if target_track.index == session.current_track.index:
+        live_track_url = session.client.stream_url(session.session_id, target_track.index)
+        if (
+            target_track.index == session.current_track.index
+            and session.stream_url == live_track_url
+        ):
             current_state = self.hass.states.get(speaker_entity_id)
             session.sync_suppressed = True
             if speaker_supports_seek(current_state):
@@ -1849,7 +2313,12 @@ class PlaybackCoordinator:
         target_track, intra_offset = select_track_for_position(
             session.audio_tracks, target_position
         )
-        if target_track.index == session.current_track.index and not session.speaker_idled_on_pause:
+        live_track_url = session.client.stream_url(session.session_id, target_track.index)
+        if (
+            target_track.index == session.current_track.index
+            and not session.speaker_idled_on_pause
+            and session.stream_url == live_track_url
+        ):
             current_state = self.hass.states.get(session.speaker_entity_id)
             if not speaker_supports_seek(current_state):
                 if session.is_paused or (
@@ -1923,10 +2392,17 @@ class PlaybackCoordinator:
         )
         return pos, time_listened
 
-    def _detach_session(self, speaker_entity_id: str) -> ActivePlaybackSession | None:
+    def _detach_session(
+        self,
+        speaker_entity_id: str,
+        *,
+        keep_persisted: bool = False,
+    ) -> ActivePlaybackSession | None:
         session = self._sessions_by_speaker.pop(speaker_entity_id, None)
         if session is None:
             return None
+        if not keep_persisted and self._persisted_records.pop(speaker_entity_id, None) is not None:
+            self.hass.async_create_task(self._async_save_persisted_records())
         self._maybe_cleanup_call_service_listener()
         session.cancel_timers_and_listeners()
         self._notify_session_listeners(speaker_entity_id, None)
@@ -1988,6 +2464,7 @@ class PlaybackCoordinator:
         time_listened: float | None = None,
         stop_speaker: bool = False,
         clear_playlist: bool = False,
+        preserve_for_adoption: bool = False,
         expected_session_id: str | None = None,
     ) -> None:
         session = self._sessions_by_speaker.get(speaker_entity_id)
@@ -1995,14 +2472,29 @@ class PlaybackCoordinator:
             return
         if expected_session_id is not None and session.session_id != expected_session_id:
             return
+        now = dt_util.utcnow()
         if final_position is None and write_progress:
-            pos, live_elapsed = self._capture_live_position_and_elapsed(session)
+            pos, live_elapsed = self._capture_live_position_and_elapsed(session, now=now)
             elapsed = live_elapsed if time_listened is None else time_listened
         else:
             pos = final_position
             elapsed = 0.0 if time_listened is None else time_listened
 
-        self._detach_session(speaker_entity_id)
+        should_preserve = (
+            preserve_for_adoption
+            and not stop_speaker
+            and self._should_persist_for_adoption(session)
+        )
+        if should_preserve:
+            await self._async_ensure_store_loaded()
+            self._persisted_records[speaker_entity_id] = self._build_persisted_record(
+                session, pos, now
+            )
+            await self._async_save_persisted_records()
+        elif self._persisted_records.pop(speaker_entity_id, None) is not None:
+            await self._async_save_persisted_records()
+
+        self._detach_session(speaker_entity_id, keep_persisted=should_preserve)
 
         if stop_speaker:
             try:
@@ -2017,7 +2509,7 @@ class PlaybackCoordinator:
                     "Failed to stop speaker %s during handoff: %s", speaker_entity_id, err
                 )
 
-        if stop_speaker or clear_playlist:
+        if (stop_speaker or clear_playlist) and not should_preserve:
             await self._async_clear_closed_session_playlist(
                 speaker_entity_id,
                 session.stream_url,
@@ -2032,17 +2524,29 @@ class PlaybackCoordinator:
         )
 
     async def async_close_entry_sessions(self, entry_id: str) -> None:
+        self._cancel_entry_pending_adoptions(entry_id)
         speaker_ids = [
             speaker_id
             for speaker_id, session in self._sessions_by_speaker.items()
             if session.entry_id == entry_id
         ]
         for speaker_id in speaker_ids:
-            await self.async_close_session(speaker_id, write_progress=True, clear_playlist=True)
+            await self.async_close_session(
+                speaker_id,
+                write_progress=True,
+                clear_playlist=True,
+                preserve_for_adoption=True,
+            )
 
     async def async_close_all_sessions(self) -> None:
+        self._cancel_all_pending_adoptions()
         for speaker_id in list(self._sessions_by_speaker):
-            await self.async_close_session(speaker_id, write_progress=True, clear_playlist=True)
+            await self.async_close_session(
+                speaker_id,
+                write_progress=True,
+                clear_playlist=True,
+                preserve_for_adoption=True,
+            )
 
 
 def get_playback_coordinator(hass: HomeAssistant) -> PlaybackCoordinator:

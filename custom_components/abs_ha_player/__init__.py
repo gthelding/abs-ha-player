@@ -66,6 +66,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
         coordinator=coordinator,
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await coordinator.async_restore_entry_sessions(entry)
     return True
 
 
@@ -76,6 +77,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool
         await coordinator.async_close_entry_sessions(entry.entry_id)
         coordinator.unregister_entry(entry.entry_id)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> None:
+    await get_playback_coordinator(hass).async_discard_entry_persisted_sessions(entry.entry_id)
 
 
 def get_loaded_entries(hass: HomeAssistant) -> list[AbsConfigEntry]:

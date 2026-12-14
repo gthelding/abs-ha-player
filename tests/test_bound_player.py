@@ -1585,3 +1585,61 @@ async def test_idle_bound_player_shows_podcast_preview_and_clears_when_empty(
     assert podcast_state.attributes[ATTR_MEDIA_TITLE] == "Episode 1"
     assert podcast_state.attributes[ATTR_MEDIA_ARTIST] == "Revolutions"
     assert podcast_state.attributes[ATTR_ENTITY_PICTURE].startswith("/api/media_player_proxy/")
+
+
+async def test_bound_player_readopts_still_playing_stream_across_entry_reload(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=420.0,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+    )
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": bound_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "album",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    playing_state = hass.states.get(bound_id)
+    assert playing_state is not None
+    assert playing_state.state == MediaPlayerState.PLAYING
+    play_calls_before = len(speaker.play_media_calls)
+
+    freezer.tick(timedelta(seconds=30))
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert len(speaker.play_media_calls) == play_calls_before
+    readopted_state = hass.states.get(bound_id)
+    assert readopted_state is not None
+    assert readopted_state.state == MediaPlayerState.PLAYING
+    assert readopted_state.attributes[ATTR_MEDIA_TITLE] == "Dune"
+    assert readopted_state.attributes[ATTR_MEDIA_ARTIST] == "Frank Herbert"
+    assert readopted_state.attributes[ATTR_MEDIA_POSITION] == pytest.approx(450.0)
+    assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(450.0)
