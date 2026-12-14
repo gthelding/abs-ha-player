@@ -1461,3 +1461,49 @@ async def test_sendspin_pause_dropping_to_idle_keeps_bound_player_paused_with_me
     await hass.async_block_till_done()
     assert hass.states.get(bound_id).state == MediaPlayerState.IDLE
     assert server.open_sessions == {}
+
+
+async def test_sendspin_pause_to_idle_prefers_old_state_position_over_zeroed_idle_state(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(GREG_API_KEY, "book-dune", current_time=400.0, duration=3600.0)
+
+    hub = FakeSpeakerHub(hass)
+    sendspin = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        idle_on_pause=True,
+        zero_position_on_stop=True,
+    )
+    entry = await _setup_entry(hass, bound_speakers=[sendspin.entity_id])
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": bound_id,
+            ATTR_MEDIA_CONTENT_ID: f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            ATTR_MEDIA_CONTENT_TYPE: "album",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    freezer.tick(timedelta(seconds=20))
+    await hass.services.async_call(
+        "media_player",
+        "media_pause",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(420.0)
+    assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(420.0)
+    assert hass.states.get(bound_id).attributes[ATTR_MEDIA_POSITION] == pytest.approx(420.0)

@@ -2187,3 +2187,59 @@ async def test_playing_wait_timeout_allows_25s_buffering_before_closing_at_35s(
     await hass.async_block_till_done()
 
     assert speaker.seek_calls == [pytest.approx(500.0)]
+
+
+async def test_seek_landing_rejects_early_position_within_old_15s_window(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=19.94,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        ignore_seek=True,
+        idle_on_pause=True,
+    )
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    freezer.tick(timedelta(seconds=5))
+    speaker.media_position = 5.0
+    speaker.media_position_updated_at = dt_util.utcnow()
+    speaker.write_state()
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "media_player",
+        "media_pause",
+        {"entity_id": speaker.entity_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    assert server.sync_calls == []
+    assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(19.94)

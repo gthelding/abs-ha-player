@@ -49,7 +49,8 @@ from .const import (
     DATA_COORDINATOR,
     DOMAIN,
     PLAYING_WAIT_TIMEOUT_SECONDS,
-    SEEK_LANDING_TOLERANCE_SECONDS,
+    SEEK_LANDING_EARLY_TOLERANCE_SECONDS,
+    SEEK_LANDING_LATE_TOLERANCE_SECONDS,
     SEEK_SETTLE_TIMEOUT_SECONDS,
     SEEK_THRESHOLD_SECONDS,
     SYNC_INTERVAL_SECONDS,
@@ -84,6 +85,16 @@ def build_play_media_service_data(
     if features & int(MediaPlayerEntityFeature.MEDIA_ENQUEUE):
         data[ATTR_MEDIA_ENQUEUE] = MediaPlayerEnqueue.REPLACE
     return data
+
+
+def _position_landed(pos: float | None, target: float) -> bool:
+    if pos is None:
+        return False
+    return (
+        (target - SEEK_LANDING_EARLY_TOLERANCE_SECONDS)
+        <= pos
+        <= (target + SEEK_LANDING_LATE_TOLERANCE_SECONDS)
+    )
 
 
 def _matches_stream_url(content_id: Any, stream_url: str | None) -> bool:
@@ -613,9 +624,7 @@ class PlaybackCoordinator:
             now=now,
             extrapolate=current_state.state == MediaPlayerState.PLAYING,
         )
-        if target is not None and (
-            pos is None or abs(pos - target) > SEEK_LANDING_TOLERANCE_SECONDS
-        ):
+        if target is not None and not _position_landed(pos, target):
             self._enter_read_only(
                 session,
                 f"speaker position ({pos}) did not reach seek target {target:.1f}s",
@@ -889,10 +898,8 @@ class PlaybackCoordinator:
                 now=now,
                 extrapolate=True,
             )
-            if (
-                pos is not None
-                and abs(pos - session.awaiting_seek_target) <= SEEK_LANDING_TOLERANCE_SECONDS
-            ):
+            if _position_landed(pos, session.awaiting_seek_target):
+                assert pos is not None
                 self._cancel_seek_wait_timer(session)
                 session.awaiting_seek_target = None
                 session.seeking_in_flight = False
@@ -998,16 +1005,16 @@ class PlaybackCoordinator:
             or session.pending_seek_offset is not None
             or session.awaiting_seek_target is not None
         ):
+            if session.awaiting_seek_target is not None:
+                _LOGGER.warning(
+                    "Skipping pause progress sync on %s for %s: seek target %.1fs never landed",
+                    session.speaker_entity_id,
+                    session.library_item_id,
+                    session.awaiting_seek_target,
+                )
             self._notify_session_listeners(session.speaker_entity_id, session)
             return
-        pos = extract_whole_position(
-            new_state,
-            session.current_track,
-            session.duration,
-            now=now,
-            extrapolate=False,
-        )
-        if pos is None:
+        if from_idle_on_pause:
             pos = extract_whole_position(
                 old_state,
                 session.current_track,
@@ -1015,6 +1022,30 @@ class PlaybackCoordinator:
                 now=now,
                 extrapolate=True,
             )
+            if pos is None:
+                pos = extract_whole_position(
+                    new_state,
+                    session.current_track,
+                    session.duration,
+                    now=now,
+                    extrapolate=False,
+                )
+        else:
+            pos = extract_whole_position(
+                new_state,
+                session.current_track,
+                session.duration,
+                now=now,
+                extrapolate=False,
+            )
+            if pos is None:
+                pos = extract_whole_position(
+                    old_state,
+                    session.current_track,
+                    session.duration,
+                    now=now,
+                    extrapolate=True,
+                )
         if pos is None:
             pos = session.last_valid_local_position
         if pos is None:
@@ -1335,9 +1366,7 @@ class PlaybackCoordinator:
             now=now,
             extrapolate=not is_paused,
         )
-        landed = not needs_landing_check or (
-            pos is not None and abs(pos - expected_whole_pos) <= SEEK_LANDING_TOLERANCE_SECONDS
-        )
+        landed = not needs_landing_check or _position_landed(pos, expected_whole_pos)
         if not landed:
             session.seeking_in_flight = False
             self._start_seek_wait_timer(session)
