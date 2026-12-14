@@ -104,6 +104,7 @@ class FakeSpeaker:
     volume_level: float | None = 0.5
     is_volume_muted: bool | None = False
     supports_volume_step: bool = True
+    supports_enqueue: bool = False
     play_media_calls: list[dict[str, Any]] = field(default_factory=list)
     seek_calls: list[float] = field(default_factory=list)
     pause_calls: int = 0
@@ -128,6 +129,8 @@ class FakeSpeaker:
             base = int(STANDARD_SPEAKER_FEATURES)
         if self.supports_volume_step:
             base |= int(MediaPlayerEntityFeature.VOLUME_STEP)
+        if self.supports_enqueue:
+            base |= int(MediaPlayerEntityFeature.MEDIA_ENQUEUE)
         return base
 
     def current_extrapolated_position(self) -> float | None:
@@ -174,7 +177,13 @@ class FakeSpeaker:
 
         self.hass.states.async_set(self.entity_id, self.state, attrs)
 
-    async def handle_play_media(self, media_content_id: str, media_content_type: str) -> None:
+    async def handle_play_media(
+        self,
+        media_content_id: str,
+        media_content_type: str,
+        *,
+        enqueue: Any = None,
+    ) -> None:
         resolved_id = media_content_id
         resolved_type = media_content_type
         if media_source.is_media_source_id(media_content_id):
@@ -185,13 +194,14 @@ class FakeSpeaker:
             resolved_type = play_media.mime_type
 
         self.service_log.append(("play_media", resolved_id, self.state))
-        self.play_media_calls.append(
-            {
-                "media_content_id": resolved_id,
-                "media_content_type": resolved_type,
-                "original_media_content_id": media_content_id,
-            }
-        )
+        call_record: dict[str, Any] = {
+            "media_content_id": resolved_id,
+            "media_content_type": resolved_type,
+            "original_media_content_id": media_content_id,
+        }
+        if enqueue is not None:
+            call_record["enqueue"] = enqueue
+        self.play_media_calls.append(call_record)
         if self.defer_play_media_state:
             self._pending_play = (resolved_id, resolved_type)
             return
@@ -367,7 +377,7 @@ class FakeSpeakerEntity(MediaPlayerEntity):
             self.async_write_ha_state()
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs: Any) -> None:
-        await self._speaker.handle_play_media(media_id, media_type)
+        await self._speaker.handle_play_media(media_id, media_type, enqueue=kwargs.get("enqueue"))
 
     async def async_media_seek(self, position: float) -> None:
         self._speaker.handle_seek(position)
@@ -413,8 +423,9 @@ class FakeSpeakerHub:
         async def async_play_media(call: ServiceCall) -> None:
             media_id = str(call.data[ATTR_MEDIA_CONTENT_ID])
             media_type = str(call.data.get(ATTR_MEDIA_CONTENT_TYPE, "audio/mpeg"))
+            enqueue = call.data.get("enqueue")
             for speaker in _targets(call):
-                await speaker.handle_play_media(media_id, media_type)
+                await speaker.handle_play_media(media_id, media_type, enqueue=enqueue)
 
         async def async_media_seek(call: ServiceCall) -> None:
             position = float(call.data[ATTR_MEDIA_SEEK_POSITION])
@@ -453,6 +464,7 @@ class FakeSpeakerHub:
         auto_play: bool = True,
         content_id_prefix: str = "",
         track_duration: float = 3600.0,
+        supports_enqueue: bool = False,
     ) -> FakeSpeaker:
         self._ensure_services()
         speaker = FakeSpeaker(
@@ -468,6 +480,7 @@ class FakeSpeakerHub:
             auto_play=auto_play,
             content_id_prefix=content_id_prefix,
             track_duration=track_duration,
+            supports_enqueue=supports_enqueue,
         )
         self.speakers[entity_id] = speaker
         speaker.write_state()
@@ -490,6 +503,7 @@ class FakeSpeakerHub:
         volume_level: float | None = 0.5,
         is_volume_muted: bool | None = False,
         supports_volume_step: bool = True,
+        supports_enqueue: bool = False,
     ) -> FakeSpeaker:
         if DATA_COMPONENT not in self.hass.data:
             assert await async_setup_component(self.hass, "media_player", {})
@@ -509,6 +523,7 @@ class FakeSpeakerHub:
             volume_level=volume_level,
             is_volume_muted=is_volume_muted,
             supports_volume_step=supports_volume_step,
+            supports_enqueue=supports_enqueue,
         )
         entity = FakeSpeakerEntity(speaker)
         speaker._entity = entity

@@ -1962,3 +1962,76 @@ async def test_stream_url_track_index_prefix_collision_still_triggers_takeover(
 
     assert coordinator.get_session_for_speaker(speaker.entity_id) is None
     assert len(server.close_calls) == 1
+
+
+async def test_stale_previous_stream_state_ticks_do_not_close_new_session(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=600.0,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+    )
+    speaker.state = MediaPlayerState.PLAYING
+    speaker.media_content_id = (
+        f"builtin://track/{DEFAULT_SERVER_URL}/public/session/old-pre-restart/track/1"
+    )
+    speaker.media_position = 12.0
+    speaker.media_position_updated_at = dt_util.utcnow()
+    speaker.write_state()
+    speaker.defer_play_media_state = True
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+
+    for stale_pos in (13.0, 14.0):
+        freezer.tick(timedelta(seconds=1))
+        speaker.media_position = stale_pos
+        speaker.media_position_updated_at = dt_util.utcnow()
+        speaker.write_state()
+        await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert server.close_calls == []
+    assert speaker.seek_calls == []
+
+    speaker.apply_pending_play()
+    await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert speaker.seek_calls == [pytest.approx(600.0)]
+    assert server.close_calls == []
+
+    freezer.tick(timedelta(seconds=20))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(620.0)

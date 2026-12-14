@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -40,6 +41,7 @@ from custom_components.abs_ha_player.const import (
     DOMAIN,
     build_unique_id,
 )
+from custom_components.abs_ha_player.playback import get_playback_coordinator
 from tests.conftest import DEFAULT_SERVER_URL, GREG_API_KEY, SARAH_API_KEY
 from tests.fake_abs import FakeAbsChapter, FakeAbsEpisode, FakeAbsItem, FakeAbsRouter, FakeAbsTrack
 from tests.fake_speaker import FakeSpeakerHub
@@ -1257,3 +1259,118 @@ async def test_paused_bound_player_resume_chromecast_late_seek(
     assert [action for action, _, _ in cast.service_log] == ["media_play", "media_seek"]
     assert cast.service_log[1][1] == pytest.approx(720.0)
     assert hass.states.get(bound_id).attributes[ATTR_MEDIA_POSITION] == pytest.approx(720.0)
+
+
+async def test_play_media_sends_enqueue_replace_when_speaker_supports_enqueue(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    hub = FakeSpeakerHub(hass)
+    ma_speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        supports_enqueue=True,
+    )
+    plain_speaker = await hub.async_add_speaker(
+        "media_player.living_room_cast",
+        friendly_name="Living Room Cast",
+        supports_enqueue=False,
+    )
+    entry = await _setup_entry(hass, bound_speakers=[ma_speaker.entity_id, plain_speaker.entity_id])
+    bound_ids = {
+        hass.states.get(eid).attributes["friendly_name"]: eid
+        for eid in _bound_player_entity_ids(hass, entry.entry_id)
+    }
+    ma_bound = bound_ids["Study Show 8 (ABS - greg)"]
+    plain_bound = bound_ids["Living Room Cast (ABS - greg)"]
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": ma_bound,
+            ATTR_MEDIA_CONTENT_ID: f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            ATTR_MEDIA_CONTENT_TYPE: "album",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert ma_speaker.play_media_calls[-1].get("enqueue") == "replace"
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": plain_bound,
+            ATTR_MEDIA_CONTENT_ID: f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            ATTR_MEDIA_CONTENT_TYPE: "album",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert "enqueue" not in plain_speaker.play_media_calls[-1]
+
+
+async def test_failed_earlier_play_media_does_not_close_newer_session(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+    )
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    original_handle = speaker.handle_play_media
+    first_call = True
+
+    async def _overlapping_play_media(
+        media_content_id: str,
+        media_content_type: str,
+        *,
+        enqueue: Any = None,
+    ) -> None:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            await hass.services.async_call(
+                "media_player",
+                "play_media",
+                {
+                    "entity_id": bound_id,
+                    ATTR_MEDIA_CONTENT_ID: (
+                        f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune"
+                    ),
+                    ATTR_MEDIA_CONTENT_TYPE: "album",
+                },
+                blocking=True,
+            )
+            raise HomeAssistantError("First request superseded and 404d")
+        await original_handle(media_content_id, media_content_type, enqueue=enqueue)
+
+    speaker.handle_play_media = _overlapping_play_media  # type: ignore[method-assign]
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            "media_player",
+            "play_media",
+            {
+                "entity_id": bound_id,
+                ATTR_MEDIA_CONTENT_ID: f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+                ATTR_MEDIA_CONTENT_TYPE: "album",
+            },
+            blocking=True,
+        )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    active = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert active is not None
+    assert active.session_id in server.open_sessions
+    assert hass.states.get(bound_id).state == MediaPlayerState.PLAYING

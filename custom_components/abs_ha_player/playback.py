@@ -9,9 +9,11 @@ from typing import Any
 from homeassistant.components.media_player import (
     ATTR_MEDIA_CONTENT_ID,
     ATTR_MEDIA_CONTENT_TYPE,
+    ATTR_MEDIA_ENQUEUE,
     ATTR_MEDIA_POSITION,
     ATTR_MEDIA_POSITION_UPDATED_AT,
     ATTR_MEDIA_SEEK_POSITION,
+    MediaPlayerEnqueue,
     MediaPlayerEntityFeature,
     MediaPlayerState,
 )
@@ -62,6 +64,24 @@ STOPPED_STATES = frozenset(
         "standby",
     }
 )
+
+
+def build_play_media_service_data(
+    hass: HomeAssistant,
+    speaker_entity_id: str,
+    url: str,
+    mime_type: str,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        ATTR_ENTITY_ID: speaker_entity_id,
+        ATTR_MEDIA_CONTENT_ID: url,
+        ATTR_MEDIA_CONTENT_TYPE: mime_type,
+    }
+    state = hass.states.get(speaker_entity_id)
+    features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0)) if state is not None else 0
+    if features & int(MediaPlayerEntityFeature.MEDIA_ENQUEUE):
+        data[ATTR_MEDIA_ENQUEUE] = MediaPlayerEnqueue.REPLACE
+    return data
 
 
 def _matches_stream_url(content_id: Any, stream_url: str | None) -> bool:
@@ -672,6 +692,9 @@ class PlaybackCoordinator:
         content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
         if _matches_stream_url(content_id, session.stream_url):
             session.has_observed_our_stream = True
+        elif not session.has_observed_our_stream and not session.has_started_playing:
+            if isinstance(content_id, str) and content_id:
+                return
         elif self._is_external_takeover(session, new_state):
             self._handle_external_takeover(session, old_state, now)
             return
@@ -993,11 +1016,12 @@ class PlaybackCoordinator:
             await self.hass.services.async_call(
                 "media_player",
                 "play_media",
-                {
-                    ATTR_ENTITY_ID: session.speaker_entity_id,
-                    ATTR_MEDIA_CONTENT_ID: new_url,
-                    ATTR_MEDIA_CONTENT_TYPE: next_track.mime_type,
-                },
+                build_play_media_service_data(
+                    self.hass,
+                    session.speaker_entity_id,
+                    new_url,
+                    next_track.mime_type,
+                ),
                 blocking=True,
             )
         except HomeAssistantError as err:
@@ -1497,9 +1521,12 @@ class PlaybackCoordinator:
         final_position: float | None = None,
         time_listened: float | None = None,
         stop_speaker: bool = False,
+        expected_session_id: str | None = None,
     ) -> None:
         session = self._sessions_by_speaker.get(speaker_entity_id)
         if session is None:
+            return
+        if expected_session_id is not None and session.session_id != expected_session_id:
             return
         if final_position is None and write_progress:
             pos, live_elapsed = self._capture_live_position_and_elapsed(session)

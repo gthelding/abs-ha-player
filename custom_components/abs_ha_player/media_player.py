@@ -4,8 +4,6 @@ from typing import Any
 
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
-    ATTR_MEDIA_CONTENT_ID,
-    ATTR_MEDIA_CONTENT_TYPE,
     ATTR_MEDIA_VOLUME_LEVEL,
     ATTR_MEDIA_VOLUME_MUTED,
     BrowseError,
@@ -41,7 +39,7 @@ from .identifiers import (
 )
 from .media_source import AbsMediaSource
 from .models import AbsChapter, AbsConfigEntry
-from .playback import ActivePlaybackSession, PlaybackError
+from .playback import ActivePlaybackSession, PlaybackError, build_play_media_service_data
 
 CORE_BOUND_PLAYER_FEATURES = (
     MediaPlayerEntityFeature.BROWSE_MEDIA
@@ -272,21 +270,30 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         self._validate_listener_media_source_id(media_content_id)
         return await media_source.async_browse_media(self.hass, media_content_id)
 
-    async def _async_dispatch_play_media(self, url: str, mime_type: str) -> None:
+    async def _async_dispatch_play_media(
+        self,
+        url: str,
+        mime_type: str,
+        *,
+        session_id: str | None = None,
+    ) -> None:
         try:
             await self.hass.services.async_call(
                 "media_player",
                 "play_media",
-                {
-                    ATTR_ENTITY_ID: self._speaker_entity_id,
-                    ATTR_MEDIA_CONTENT_ID: url,
-                    ATTR_MEDIA_CONTENT_TYPE: mime_type,
-                },
+                build_play_media_service_data(
+                    self.hass,
+                    self._speaker_entity_id,
+                    url,
+                    mime_type,
+                ),
                 blocking=True,
             )
         except HomeAssistantError:
             await self._coordinator.async_close_session(
-                self._speaker_entity_id, write_progress=False
+                self._speaker_entity_id,
+                write_progress=False,
+                expected_session_id=session_id,
             )
             raise
 
@@ -308,7 +315,12 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         play_media = await media_source.async_resolve_media(
             self.hass, media_id, self._speaker_entity_id
         )
-        await self._async_dispatch_play_media(play_media.url, play_media.mime_type)
+        session = self._get_active_session()
+        await self._async_dispatch_play_media(
+            play_media.url,
+            play_media.mime_type,
+            session_id=session.session_id if session is not None else None,
+        )
 
     async def async_media_play(self) -> None:
         session = self._get_active_session()
@@ -346,7 +358,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             else None
         )
         try:
-            _, play_media = await self._coordinator.async_prepare_session(
+            session, play_media = await self._coordinator.async_prepare_session(
                 self._entry,
                 self._speaker_entity_id,
                 playable_item.item_id,
@@ -355,7 +367,11 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         except PlaybackError as err:
             raise HomeAssistantError(str(err)) from err
 
-        await self._async_dispatch_play_media(play_media.url, play_media.mime_type)
+        await self._async_dispatch_play_media(
+            play_media.url,
+            play_media.mime_type,
+            session_id=session.session_id,
+        )
 
     async def async_media_pause(self) -> None:
         if self._get_active_session() is None:
