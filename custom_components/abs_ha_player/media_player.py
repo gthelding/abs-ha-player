@@ -38,7 +38,7 @@ from .identifiers import (
     strip_media_source_prefix,
 )
 from .media_source import AbsMediaSource
-from .models import AbsChapter, AbsConfigEntry
+from .models import AbsChapter, AbsConfigEntry, AbsLibraryItem
 from .playback import ActivePlaybackSession, PlaybackError, build_play_media_service_data
 
 CORE_BOUND_PLAYER_FEATURES = (
@@ -139,6 +139,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         self._attr_name = f"{speaker_name} (ABS - {entry.runtime_data.username})"
         self._attr_state = MediaPlayerState.IDLE
         self._attr_supported_features = CORE_BOUND_PLAYER_FEATURES
+        self._idle_preview: AbsLibraryItem | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -156,6 +157,23 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         )
         self._sync_attributes()
         self.async_write_ha_state()
+        self.hass.async_create_task(self._async_refresh_idle_preview())
+
+    async def _async_refresh_idle_preview(self) -> None:
+        client = self._entry.runtime_data.client
+        try:
+            items = await client.async_get_items_in_progress(
+                enabled_library_ids=self._entry.runtime_data.enabled_library_ids
+            )
+        except AbsAuthError:
+            self._entry.async_start_reauth(self.hass)
+            return
+        except AbsClientError:
+            return
+        self._idle_preview = items[0] if items else None
+        if self._get_active_session() is None and self.hass is not None:
+            self._sync_attributes()
+            self.async_write_ha_state()
 
     def _get_active_session(self) -> ActivePlaybackSession | None:
         session = self._coordinator.get_session_for_speaker(self._speaker_entity_id)
@@ -167,6 +185,8 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
     def _handle_session_update(self, session: ActivePlaybackSession | None) -> None:
         self._sync_attributes()
         self.async_write_ha_state()
+        if session is None and self.hass is not None:
+            self.hass.async_create_task(self._async_refresh_idle_preview())
 
     @callback
     def _handle_speaker_state_change(self, event: Event[EventStateChangedData]) -> None:
@@ -184,17 +204,47 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         session = self._get_active_session()
         if session is None:
             self._attr_state = MediaPlayerState.IDLE
-            self._attr_media_content_id = None
-            self._attr_media_content_type = None
-            self._attr_media_title = None
-            self._attr_media_artist = None
-            self._attr_media_album_name = None
-            self._attr_media_series_title = None
-            self._attr_media_episode = None
-            self._attr_media_duration = None
             self._attr_media_position = None
             self._attr_media_position_updated_at = None
-            self._attr_media_image_url = None
+            preview = self._idle_preview
+            if preview is None:
+                self._attr_media_content_id = None
+                self._attr_media_content_type = None
+                self._attr_media_title = None
+                self._attr_media_artist = None
+                self._attr_media_album_name = None
+                self._attr_media_series_title = None
+                self._attr_media_episode = None
+                self._attr_media_duration = None
+                self._attr_media_image_url = None
+                return
+            self._attr_media_image_url = self._entry.runtime_data.client.cover_url(preview.item_id)
+            if preview.media_type == "podcast" and preview.recent_episode is not None:
+                episode = preview.recent_episode
+                self._attr_media_content_id = build_media_source_id(
+                    "episode",
+                    self._entry.entry_id,
+                    preview.item_id,
+                    episode.episode_id,
+                )
+                self._attr_media_content_type = MediaType.EPISODE
+                self._attr_media_title = episode.title or None
+                self._attr_media_artist = preview.title or None
+                self._attr_media_series_title = preview.title or None
+                self._attr_media_episode = episode.title or None
+                self._attr_media_album_name = preview.title or None
+                self._attr_media_duration = episode.duration if episode.duration > 0 else None
+            else:
+                self._attr_media_content_id = build_media_source_id(
+                    "item", self._entry.entry_id, preview.item_id
+                )
+                self._attr_media_content_type = MediaType.ALBUM
+                self._attr_media_title = preview.title or None
+                self._attr_media_artist = preview.author_name or None
+                self._attr_media_album_name = None
+                self._attr_media_series_title = None
+                self._attr_media_episode = None
+                self._attr_media_duration = preview.duration if preview.duration > 0 else None
             return
 
         if state is not None and state.state == MediaPlayerState.PLAYING:

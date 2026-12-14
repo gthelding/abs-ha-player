@@ -151,6 +151,15 @@ def _parse_updated_at(value: Any) -> datetime | None:
     return None
 
 
+def _is_music_assistant_speaker(state: State | None) -> bool:
+    if state is None:
+        return False
+    return (
+        state.attributes.get("app_id") == "music_assistant"
+        or "mass_player_type" in state.attributes
+    )
+
+
 def extract_whole_position(
     state: State | None,
     track: AbsAudioTrack,
@@ -158,13 +167,14 @@ def extract_whole_position(
     *,
     now: datetime,
     extrapolate: bool,
+    position_offset: float = 0.0,
 ) -> float | None:
     if state is None:
         return None
     raw_pos = state.attributes.get(ATTR_MEDIA_POSITION)
     if raw_pos is None:
         return None
-    track_pos = max(0.0, float(raw_pos))
+    track_pos = max(0.0, float(raw_pos) + position_offset)
     if extrapolate and state.state == MediaPlayerState.PLAYING:
         updated_at = _parse_updated_at(state.attributes.get(ATTR_MEDIA_POSITION_UPDATED_AT))
         if updated_at is not None:
@@ -218,6 +228,9 @@ class ActivePlaybackSession:
     pending_seek_offset: float | None = None
     seeking_in_flight: bool = False
     awaiting_seek_target: float | None = None
+    last_seek_offset: float | None = None
+    last_seek_at: datetime | None = None
+    seek_position_base: float = 0.0
     read_only: bool = False
     sync_suppressed: bool = False
     has_started_playing: bool = False
@@ -522,6 +535,7 @@ class PlaybackCoordinator:
             session.duration,
             now=current_time,
             extrapolate=True,
+            position_offset=session.seek_position_base,
         )
         if pos is not None:
             return pos
@@ -748,12 +762,16 @@ class PlaybackCoordinator:
         if state is None or state.state != MediaPlayerState.PLAYING:
             return
 
+        if self._maybe_handle_post_seek_zero_reset(session, state, now):
+            return
+
         pos = extract_whole_position(
             state,
             session.current_track,
             session.duration,
             now=now,
             extrapolate=True,
+            position_offset=session.seek_position_base,
         )
         if pos is None:
             if not session.has_observed_position:
@@ -815,6 +833,58 @@ class PlaybackCoordinator:
         elif new_status in STOPPED_STATES:
             self._handle_stopped_state(session, old_state, new_state, now)
 
+    def _maybe_handle_post_seek_zero_reset(
+        self,
+        session: ActivePlaybackSession,
+        state: State,
+        now: datetime,
+    ) -> bool:
+        if (
+            session.seek_position_base > 0.0
+            or session.awaiting_seek_target is not None
+            or session.pending_seek_offset is not None
+            or session.reloading_track
+            or session.last_seek_offset is None
+            or session.last_seek_offset <= AGREEMENT_TOLERANCE_SECONDS
+            or session.last_seek_at is None
+        ):
+            return False
+        elapsed_since_seek = max(
+            0.0,
+            (dt_util.as_utc(now) - dt_util.as_utc(session.last_seek_at)).total_seconds(),
+        )
+        if elapsed_since_seek > 30.0:
+            return False
+        current_live_state = self.hass.states.get(session.speaker_entity_id)
+        if current_live_state is not None and current_live_state is not state:
+            return False
+        raw_pos_attr = state.attributes.get(ATTR_MEDIA_POSITION)
+        if raw_pos_attr is None:
+            return False
+        raw_pos = max(0.0, float(raw_pos_attr))
+        if (
+            raw_pos < session.last_seek_offset - AGREEMENT_TOLERANCE_SECONDS
+            and raw_pos <= elapsed_since_seek + 2.0
+        ):
+            if _is_music_assistant_speaker(state):
+                session.seek_position_base = session.last_seek_offset
+                _LOGGER.debug(
+                    "Detected Music Assistant post-seek position reset on %s "
+                    "(reported %.1fs after seeking to %.1fs); applying %.1fs offset",
+                    session.speaker_entity_id,
+                    raw_pos,
+                    session.last_seek_offset,
+                    session.seek_position_base,
+                )
+                return False
+            self._enter_read_only(
+                session,
+                f"speaker position reset to {raw_pos:.1f}s after seeking to "
+                f"{session.last_seek_offset:.1f}s",
+            )
+            return True
+        return False
+
     def _handle_external_takeover(
         self,
         session: ActivePlaybackSession,
@@ -833,6 +903,7 @@ class PlaybackCoordinator:
                 session.duration,
                 now=now,
                 extrapolate=True,
+                position_offset=session.seek_position_base,
             )
         if (
             final_pos is None
@@ -937,6 +1008,7 @@ class PlaybackCoordinator:
                 session.duration,
                 now=now,
                 extrapolate=False,
+                position_offset=session.seek_position_base,
             )
             if local_pos is None:
                 local_pos = extract_whole_position(
@@ -945,6 +1017,7 @@ class PlaybackCoordinator:
                     session.duration,
                     now=now,
                     extrapolate=False,
+                    position_offset=session.seek_position_base,
                 )
             if local_pos is None:
                 local_pos = session.last_valid_local_position
@@ -970,12 +1043,15 @@ class PlaybackCoordinator:
         session.is_paused = False
         session.pause_synced = False
         if not session.sync_suppressed and not session.read_only:
+            if self._maybe_handle_post_seek_zero_reset(session, new_state, now):
+                return
             pos = extract_whole_position(
                 new_state,
                 session.current_track,
                 session.duration,
                 now=now,
                 extrapolate=True,
+                position_offset=session.seek_position_base,
             )
             if pos is not None:
                 session.has_observed_position = True
@@ -1015,12 +1091,17 @@ class PlaybackCoordinator:
             self._notify_session_listeners(session.speaker_entity_id, session)
             return
         if from_idle_on_pause:
+            if old_state is not None and self._maybe_handle_post_seek_zero_reset(
+                session, old_state, now
+            ):
+                return
             pos = extract_whole_position(
                 old_state,
                 session.current_track,
                 session.duration,
                 now=now,
                 extrapolate=True,
+                position_offset=session.seek_position_base,
             )
             if pos is None:
                 pos = extract_whole_position(
@@ -1029,6 +1110,7 @@ class PlaybackCoordinator:
                     session.duration,
                     now=now,
                     extrapolate=False,
+                    position_offset=session.seek_position_base,
                 )
         else:
             pos = extract_whole_position(
@@ -1037,6 +1119,7 @@ class PlaybackCoordinator:
                 session.duration,
                 now=now,
                 extrapolate=False,
+                position_offset=session.seek_position_base,
             )
             if pos is None:
                 pos = extract_whole_position(
@@ -1045,6 +1128,7 @@ class PlaybackCoordinator:
                     session.duration,
                     now=now,
                     extrapolate=True,
+                    position_offset=session.seek_position_base,
                 )
         if pos is None:
             pos = session.last_valid_local_position
@@ -1128,6 +1212,7 @@ class PlaybackCoordinator:
                 session.duration,
                 now=now,
                 extrapolate=True,
+                position_offset=session.seek_position_base,
             )
             if final_pos is None:
                 final_pos = session.last_valid_local_position
@@ -1205,6 +1290,9 @@ class PlaybackCoordinator:
         session.current_track = next_track
         session.stream_url = new_url
         session.pending_seek_offset = pending_seek_offset
+        session.seek_position_base = 0.0
+        session.last_seek_offset = None
+        session.last_seek_at = None
         session.reloading_track = True
         session.sync_suppressed = True
         session.is_paused = False
@@ -1325,6 +1413,9 @@ class PlaybackCoordinator:
             return
         expected_whole_pos = session.current_track.start_offset + seek_offset
         needs_landing_check = seek_offset > SEEK_THRESHOLD_SECONDS
+        session.seek_position_base = 0.0
+        session.last_seek_offset = seek_offset
+        session.last_seek_at = dt_util.utcnow()
         session.seeking_in_flight = True
         session.sync_suppressed = True
         session.awaiting_seek_target = expected_whole_pos if needs_landing_check else None
@@ -1486,6 +1577,7 @@ class PlaybackCoordinator:
             session.duration,
             now=now,
             extrapolate=False,
+            position_offset=session.seek_position_base,
         )
         if local_position is None:
             local_position = session.last_valid_local_position
@@ -1549,6 +1641,9 @@ class PlaybackCoordinator:
             current_state = self.hass.states.get(speaker_entity_id)
             session.sync_suppressed = True
             if speaker_supports_seek(current_state):
+                session.seek_position_base = 0.0
+                session.last_seek_offset = intra_offset
+                session.last_seek_at = dt_util.utcnow()
                 try:
                     await self.hass.services.async_call(
                         "media_player",
@@ -1699,6 +1794,7 @@ class PlaybackCoordinator:
             session.duration,
             now=current_now,
             extrapolate=True,
+            position_offset=session.seek_position_base,
         )
         if pos is None:
             pos = session.last_valid_local_position

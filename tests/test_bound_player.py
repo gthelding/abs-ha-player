@@ -1190,7 +1190,8 @@ async def test_room_to_room_handoff_between_two_bound_players(
 
     assert living_room.stop_calls == 1
     assert hass.states.get(living_bound).state == MediaPlayerState.IDLE
-    assert ATTR_MEDIA_TITLE not in hass.states.get(living_bound).attributes
+    assert hass.states.get(living_bound).attributes[ATTR_MEDIA_TITLE] == "Dune"
+    assert ATTR_MEDIA_POSITION not in hass.states.get(living_bound).attributes
 
     bedroom_state = hass.states.get(bedroom_bound)
     assert bedroom_state.state == MediaPlayerState.PLAYING
@@ -1507,3 +1508,80 @@ async def test_sendspin_pause_to_idle_prefers_old_state_position_over_zeroed_idl
     assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(420.0)
     assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(420.0)
     assert hass.states.get(bound_id).attributes[ATTR_MEDIA_POSITION] == pytest.approx(420.0)
+
+
+async def test_idle_bound_player_shows_continue_listening_preview_metadata(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.items_by_id["book-dune"].in_progress = True
+    server.items_by_id["book-dune"].progress_last_update = 1700000100000
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=450.0,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+    )
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    state = hass.states.get(bound_id)
+    assert state is not None
+    assert state.state == MediaPlayerState.IDLE
+    assert state.attributes[ATTR_MEDIA_TITLE] == "Dune"
+    assert state.attributes[ATTR_MEDIA_ARTIST] == "Frank Herbert"
+    assert state.attributes[ATTR_MEDIA_DURATION] == pytest.approx(3600.0)
+    assert state.attributes[ATTR_ENTITY_PICTURE].startswith("/api/media_player_proxy/")
+
+
+async def test_idle_bound_player_shows_podcast_preview_and_clears_when_empty(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+    )
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    empty_state = hass.states.get(bound_id)
+    assert empty_state is not None
+    assert empty_state.state == MediaPlayerState.IDLE
+    assert ATTR_MEDIA_TITLE not in empty_state.attributes
+    assert ATTR_ENTITY_PICTURE not in empty_state.attributes
+
+    server = fake_abs_router.default_server
+    server.items_by_id["pod-history"].in_progress = True
+    server.items_by_id["pod-history"].recent_episode_id = "ep-101"
+    server.items_by_id["pod-history"].progress_last_update = 1700000200000
+    server.set_progress(
+        GREG_API_KEY,
+        "pod-history",
+        episode_id="ep-101",
+        current_time=240.0,
+        duration=1800.0,
+        last_update=1700000200000,
+    )
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    podcast_state = hass.states.get(bound_id)
+    assert podcast_state is not None
+    assert podcast_state.state == MediaPlayerState.IDLE
+    assert podcast_state.attributes[ATTR_MEDIA_TITLE] == "Episode 1"
+    assert podcast_state.attributes[ATTR_MEDIA_ARTIST] == "Revolutions"
+    assert podcast_state.attributes[ATTR_ENTITY_PICTURE].startswith("/api/media_player_proxy/")

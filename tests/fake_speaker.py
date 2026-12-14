@@ -98,6 +98,7 @@ class FakeSpeaker:
     idle_on_pause: bool = False
     ignore_seek: bool = False
     idle_during_seek: bool = False
+    app_id: str | None = None
     track_duration: float = 3600.0
     state: str = MediaPlayerState.IDLE
     media_content_id: str | None = None
@@ -160,6 +161,8 @@ class FakeSpeaker:
             attrs[ATTR_MEDIA_CONTENT_ID] = self.media_content_id
         if self.media_content_type is not None:
             attrs[ATTR_MEDIA_CONTENT_TYPE] = self.media_content_type
+        if self.app_id is not None:
+            attrs["app_id"] = self.app_id
         if self.state in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
             attrs[ATTR_MEDIA_DURATION] = self.track_duration
             if not self.omit_position and self.media_position is not None:
@@ -374,6 +377,7 @@ class FakeSpeakerEntity(MediaPlayerEntity):
         self._attr_is_volume_muted = speaker.is_volume_muted
         self._attr_media_content_id = speaker.media_content_id
         self._attr_media_content_type = speaker.media_content_type
+        self._attr_app_id = speaker.app_id
         if speaker.state in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
             self._attr_media_duration = speaker.track_duration
             if not speaker.omit_position and speaker.media_position is not None:
@@ -494,6 +498,7 @@ class FakeSpeakerHub:
         idle_on_pause: bool = False,
         ignore_seek: bool = False,
         idle_during_seek: bool = False,
+        app_id: str | None = None,
         track_duration: float = 3600.0,
         supports_enqueue: bool = False,
     ) -> FakeSpeaker:
@@ -513,6 +518,7 @@ class FakeSpeakerHub:
             idle_on_pause=idle_on_pause,
             ignore_seek=ignore_seek,
             idle_during_seek=idle_during_seek,
+            app_id=app_id,
             track_duration=track_duration,
             supports_enqueue=supports_enqueue,
         )
@@ -536,6 +542,7 @@ class FakeSpeakerHub:
         idle_on_pause: bool = False,
         ignore_seek: bool = False,
         idle_during_seek: bool = False,
+        app_id: str | None = None,
         track_duration: float = 3600.0,
         volume_level: float | None = 0.5,
         is_volume_muted: bool | None = False,
@@ -559,6 +566,7 @@ class FakeSpeakerHub:
             idle_on_pause=idle_on_pause,
             ignore_seek=ignore_seek,
             idle_during_seek=idle_during_seek,
+            app_id=app_id,
             track_duration=track_duration,
             volume_level=volume_level,
             is_volume_muted=is_volume_muted,
