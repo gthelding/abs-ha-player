@@ -203,7 +203,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             self._attr_state = MediaPlayerState.PAUSED
         elif state is not None and state.state == MediaPlayerState.BUFFERING:
             self._attr_state = MediaPlayerState.BUFFERING
-        elif session.reloading_track:
+        elif session.reloading_track or session.seeking_in_flight:
             self._attr_state = MediaPlayerState.PLAYING
         else:
             self._attr_state = MediaPlayerState.IDLE
@@ -376,6 +376,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
     async def async_media_pause(self) -> None:
         if self._get_active_session() is None:
             return
+        self._coordinator.mark_pause_requested(self._speaker_entity_id)
         await self.hass.services.async_call(
             "media_player",
             "media_pause",

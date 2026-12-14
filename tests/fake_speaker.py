@@ -95,6 +95,9 @@ class FakeSpeaker:
     auto_play: bool = True
     defer_play_media_state: bool = False
     content_id_prefix: str = ""
+    idle_on_pause: bool = False
+    ignore_seek: bool = False
+    idle_during_seek: bool = False
     track_duration: float = 3600.0
     state: str = MediaPlayerState.IDLE
     media_content_id: str | None = None
@@ -236,6 +239,23 @@ class FakeSpeaker:
     def handle_seek(self, position: float) -> None:
         self.service_log.append(("media_seek", position, self.state))
         self.seek_calls.append(position)
+        if self.ignore_seek:
+            self.write_state()
+            return
+        if self.idle_during_seek:
+            self.state = MediaPlayerState.IDLE
+            if not self.omit_position:
+                self.media_position = position
+                self.media_position_updated_at = dt_util.utcnow()
+            self.write_state()
+            return
+        if not self.omit_position:
+            self.media_position = position
+            self.media_position_updated_at = dt_util.utcnow()
+        self.write_state()
+
+    def complete_seek(self, position: float) -> None:
+        self.state = MediaPlayerState.PLAYING
         if not self.omit_position:
             self.media_position = position
             self.media_position_updated_at = dt_util.utcnow()
@@ -244,6 +264,14 @@ class FakeSpeaker:
     def handle_pause(self) -> None:
         self.service_log.append(("media_pause", None, self.state))
         self.pause_calls += 1
+        if self.idle_on_pause:
+            pos = self.current_extrapolated_position()
+            self.state = MediaPlayerState.IDLE
+            if not self.omit_position and pos is not None:
+                self.media_position = pos
+                self.media_position_updated_at = dt_util.utcnow()
+            self.write_state()
+            return
         self.pause()
 
     def pause(self) -> None:
@@ -463,6 +491,9 @@ class FakeSpeakerHub:
         talkback: bool = False,
         auto_play: bool = True,
         content_id_prefix: str = "",
+        idle_on_pause: bool = False,
+        ignore_seek: bool = False,
+        idle_during_seek: bool = False,
         track_duration: float = 3600.0,
         supports_enqueue: bool = False,
     ) -> FakeSpeaker:
@@ -479,6 +510,9 @@ class FakeSpeakerHub:
             talkback=talkback,
             auto_play=auto_play,
             content_id_prefix=content_id_prefix,
+            idle_on_pause=idle_on_pause,
+            ignore_seek=ignore_seek,
+            idle_during_seek=idle_during_seek,
             track_duration=track_duration,
             supports_enqueue=supports_enqueue,
         )
@@ -499,6 +533,9 @@ class FakeSpeakerHub:
         talkback: bool = False,
         auto_play: bool = True,
         content_id_prefix: str = "",
+        idle_on_pause: bool = False,
+        ignore_seek: bool = False,
+        idle_during_seek: bool = False,
         track_duration: float = 3600.0,
         volume_level: float | None = 0.5,
         is_volume_muted: bool | None = False,
@@ -519,6 +556,9 @@ class FakeSpeakerHub:
             talkback=talkback,
             auto_play=auto_play,
             content_id_prefix=content_id_prefix,
+            idle_on_pause=idle_on_pause,
+            ignore_seek=ignore_seek,
+            idle_during_seek=idle_during_seek,
             track_duration=track_duration,
             volume_level=volume_level,
             is_volume_muted=is_volume_muted,

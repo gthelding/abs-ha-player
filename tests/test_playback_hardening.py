@@ -1336,7 +1336,7 @@ async def test_playing_wait_timeout_closes_session_empty_on_initial_start(
     assert "sess-1" in server.open_sessions
     assert speaker.seek_calls == []
 
-    freezer.tick(timedelta(seconds=16))
+    freezer.tick(timedelta(seconds=36))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
@@ -1441,7 +1441,7 @@ async def test_playing_wait_timeout_closes_session_empty_on_cross_track_reload(
     await hass.async_block_till_done()
     assert speaker.state == MediaPlayerState.BUFFERING
 
-    freezer.tick(timedelta(seconds=16))
+    freezer.tick(timedelta(seconds=36))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
@@ -1735,7 +1735,7 @@ async def test_cross_track_reload_times_out_when_speaker_stays_on_old_playing_ur
     await coordinator.async_seek(speaker.entity_id, 2750.0)
     await hass.async_block_till_done()
 
-    freezer.tick(timedelta(seconds=16))
+    freezer.tick(timedelta(seconds=36))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
@@ -2035,3 +2035,155 @@ async def test_stale_previous_stream_state_ticks_do_not_close_new_session(
     await hass.async_block_till_done()
 
     assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(620.0)
+
+
+async def test_transient_idle_during_media_seek_does_not_close_abs_session(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        idle_during_seek=True,
+    )
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+
+    await coordinator.async_seek(speaker.entity_id, 900.0)
+    await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert server.close_calls == []
+    assert session.session_id in server.open_sessions
+
+    freezer.tick(timedelta(seconds=1))
+    speaker.complete_seek(900.0)
+    await hass.async_block_till_done()
+
+    freezer.tick(timedelta(seconds=20))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert server.close_calls == []
+    assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(920.0)
+
+
+async def test_ignored_seek_never_clobbers_remote_position_on_stop_or_timeout(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=800.0,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        ignore_seek=True,
+    )
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    freezer.tick(timedelta(seconds=6))
+    speaker.media_position = 6.0
+    speaker.media_position_updated_at = dt_util.utcnow()
+    speaker.write_state()
+    await hass.async_block_till_done()
+
+    speaker.stop()
+    await hass.async_block_till_done()
+
+    assert server.sync_calls == []
+    assert len(server.close_calls) == 1
+    assert server.close_calls[0]["body"] == {}
+    assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(800.0)
+
+
+async def test_playing_wait_timeout_allows_25s_buffering_before_closing_at_35s(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(GREG_API_KEY, "book-dune", current_time=500.0, duration=3600.0)
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        auto_play=False,
+    )
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+
+    freezer.tick(timedelta(seconds=25))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert server.close_calls == []
+
+    speaker.finish_buffering()
+    await hass.async_block_till_done()
+
+    assert speaker.seek_calls == [pytest.approx(500.0)]
