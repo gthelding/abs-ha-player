@@ -94,6 +94,7 @@ class FakeSpeaker:
     talkback: bool = False
     auto_play: bool = True
     defer_play_media_state: bool = False
+    content_id_prefix: str = ""
     track_duration: float = 3600.0
     state: str = MediaPlayerState.IDLE
     media_content_id: str | None = None
@@ -194,7 +195,7 @@ class FakeSpeaker:
         if self.defer_play_media_state:
             self._pending_play = (resolved_id, resolved_type)
             return
-        self.media_content_id = resolved_id
+        self.media_content_id = f"{self.content_id_prefix}{resolved_id}"
         self.media_content_type = resolved_type
         self.media_position = None if self.omit_position else 0.0
         self.media_position_updated_at = None if self.omit_position else dt_util.utcnow()
@@ -208,7 +209,7 @@ class FakeSpeaker:
         assert self._pending_play is not None
         resolved_id, resolved_type = self._pending_play
         self._pending_play = None
-        self.media_content_id = resolved_id
+        self.media_content_id = f"{self.content_id_prefix}{resolved_id}"
         self.media_content_type = resolved_type
         self.media_position = None if self.omit_position else 0.0
         self.media_position_updated_at = None if self.omit_position else dt_util.utcnow()
@@ -450,6 +451,7 @@ class FakeSpeakerHub:
         zero_position_on_stop: bool = False,
         talkback: bool = False,
         auto_play: bool = True,
+        content_id_prefix: str = "",
         track_duration: float = 3600.0,
     ) -> FakeSpeaker:
         self._ensure_services()
@@ -464,6 +466,7 @@ class FakeSpeakerHub:
             zero_position_on_stop=zero_position_on_stop,
             talkback=talkback,
             auto_play=auto_play,
+            content_id_prefix=content_id_prefix,
             track_duration=track_duration,
         )
         self.speakers[entity_id] = speaker
@@ -482,6 +485,7 @@ class FakeSpeakerHub:
         zero_position_on_stop: bool = False,
         talkback: bool = False,
         auto_play: bool = True,
+        content_id_prefix: str = "",
         track_duration: float = 3600.0,
         volume_level: float | None = 0.5,
         is_volume_muted: bool | None = False,
@@ -500,6 +504,7 @@ class FakeSpeakerHub:
             zero_position_on_stop=zero_position_on_stop,
             talkback=talkback,
             auto_play=auto_play,
+            content_id_prefix=content_id_prefix,
             track_duration=track_duration,
             volume_level=volume_level,
             is_volume_muted=is_volume_muted,

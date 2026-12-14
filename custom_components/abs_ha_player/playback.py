@@ -64,6 +64,20 @@ STOPPED_STATES = frozenset(
 )
 
 
+def _matches_stream_url(content_id: Any, stream_url: str | None) -> bool:
+    if not isinstance(content_id, str) or not content_id or not stream_url:
+        return False
+    if content_id == stream_url:
+        return True
+    idx = content_id.find(stream_url)
+    if idx == -1:
+        return False
+    end = idx + len(stream_url)
+    if end < len(content_id) and content_id[end] not in ("?", "#"):
+        return False
+    return idx == 0 or content_id[idx - 1] in ("/", ":")
+
+
 class PlaybackError(Exception):
     pass
 
@@ -636,9 +650,11 @@ class PlaybackCoordinator:
         content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
         if not isinstance(content_id, str) or not content_id:
             return False
-        if content_id == session.stream_url:
+        if _matches_stream_url(content_id, session.stream_url):
             return False
-        return not (session.reloading_track and content_id == session.previous_stream_url)
+        return not (
+            session.reloading_track and _matches_stream_url(content_id, session.previous_stream_url)
+        )
 
     @callback
     def _on_speaker_state_change(
@@ -654,7 +670,7 @@ class PlaybackCoordinator:
 
         now = dt_util.utcnow()
         content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
-        if content_id == session.stream_url:
+        if _matches_stream_url(content_id, session.stream_url):
             session.has_observed_our_stream = True
         elif self._is_external_takeover(session, new_state):
             self._handle_external_takeover(session, old_state, now)
@@ -706,7 +722,7 @@ class PlaybackCoordinator:
         session.explicit_stop_requested = False
         if session.reloading_track:
             content_id = new_state.attributes.get(ATTR_MEDIA_CONTENT_ID)
-            if content_id is not None and content_id != session.stream_url:
+            if content_id is not None and not _matches_stream_url(content_id, session.stream_url):
                 return
             self._cancel_playing_wait_timer(session)
             session.reloading_track = False
@@ -998,7 +1014,10 @@ class PlaybackCoordinator:
         if (
             current_state is not None
             and current_state.state == MediaPlayerState.PLAYING
-            and current_state.attributes.get(ATTR_MEDIA_CONTENT_ID) == session.stream_url
+            and _matches_stream_url(
+                current_state.attributes.get(ATTR_MEDIA_CONTENT_ID),
+                session.stream_url,
+            )
         ):
             await self._async_complete_track_reload(session, current_state)
         else:

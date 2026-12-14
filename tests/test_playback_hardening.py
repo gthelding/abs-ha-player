@@ -11,6 +11,7 @@ from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.abs_ha_player.const import (
@@ -1859,3 +1860,105 @@ async def test_paused_seek_on_unseekable_speaker_degrades_after_reaching_playing
     assert session.read_only is True
     assert session.pending_seek_offset is None
     assert speaker.seek_calls == []
+
+
+async def test_wrapped_stream_url_prefix_does_not_trigger_false_takeover(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=600.0,
+        duration=3600.0,
+        last_update=1700000100000,
+    )
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+    )
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+    assert speaker.seek_calls == [pytest.approx(600.0)]
+    assert server.close_calls == []
+
+    freezer.tick(timedelta(seconds=20))
+    speaker.media_position = 620.0
+    speaker.media_position_updated_at = dt_util.utcnow()
+    speaker.write_state()
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert server.close_calls == []
+    assert server.sync_calls[-1]["body"]["currentTime"] == pytest.approx(620.0)
+
+    await coordinator.async_seek(speaker.entity_id, 1500.0)
+    await hass.async_block_till_done()
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is session
+    assert session.current_track.index == 2
+    assert speaker.seek_calls[-1] == pytest.approx(300.0)
+    assert server.close_calls == []
+
+    speaker.take_over("builtin://track/https://other.example/song.mp3")
+    await hass.async_block_till_done()
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is None
+    assert len(server.close_calls) == 1
+
+
+async def test_stream_url_track_index_prefix_collision_still_triggers_takeover(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_multifile_books(fake_abs_router)
+    server = fake_abs_router.default_server
+    await _setup_media_source(hass)
+    entry = await _setup_listener(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker("media_player.living_room", friendly_name="Living Room")
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": speaker.entity_id,
+            "media_content_id": f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            "media_content_type": "audio/mpeg",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+    assert session.stream_url.endswith("/track/1")
+
+    speaker.take_over(f"{session.stream_url}0")
+    await hass.async_block_till_done()
+
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is None
+    assert len(server.close_calls) == 1
