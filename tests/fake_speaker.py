@@ -109,11 +109,13 @@ class FakeSpeaker:
     is_volume_muted: bool | None = False
     supports_volume_step: bool = True
     supports_enqueue: bool = False
+    supports_clear_playlist: bool = False
     play_media_calls: list[dict[str, Any]] = field(default_factory=list)
     seek_calls: list[float] = field(default_factory=list)
     pause_calls: int = 0
     stop_calls: int = 0
     play_calls: int = 0
+    clear_playlist_calls: int = 0
     volume_set_calls: list[float] = field(default_factory=list)
     volume_up_calls: int = 0
     volume_down_calls: int = 0
@@ -135,6 +137,8 @@ class FakeSpeaker:
             base |= int(MediaPlayerEntityFeature.VOLUME_STEP)
         if self.supports_enqueue:
             base |= int(MediaPlayerEntityFeature.MEDIA_ENQUEUE)
+        if self.supports_clear_playlist:
+            base |= int(MediaPlayerEntityFeature.CLEAR_PLAYLIST)
         return base
 
     def current_extrapolated_position(self) -> float | None:
@@ -301,6 +305,15 @@ class FakeSpeaker:
         self.stop_calls += 1
         self.stop()
 
+    def handle_clear_playlist(self) -> None:
+        self.service_log.append(("clear_playlist", None, self.state))
+        self.clear_playlist_calls += 1
+        self.media_content_id = None
+        self.media_content_type = None
+        self.media_position = None
+        self.media_position_updated_at = None
+        self.write_state()
+
     def handle_volume_set(self, volume: float) -> None:
         self.service_log.append(("volume_set", volume, self.state))
         self.volume_set_calls.append(volume)
@@ -423,6 +436,9 @@ class FakeSpeakerEntity(MediaPlayerEntity):
     async def async_media_stop(self) -> None:
         self._speaker.handle_stop()
 
+    async def async_clear_playlist(self) -> None:
+        self._speaker.handle_clear_playlist()
+
     async def async_set_volume_level(self, volume: float) -> None:
         self._speaker.handle_volume_set(volume)
 
@@ -476,11 +492,16 @@ class FakeSpeakerHub:
             for speaker in _targets(call):
                 speaker.handle_stop()
 
+        async def async_clear_playlist(call: ServiceCall) -> None:
+            for speaker in _targets(call):
+                speaker.handle_clear_playlist()
+
         self.hass.services.async_register("media_player", "play_media", async_play_media)
         self.hass.services.async_register("media_player", "media_seek", async_media_seek)
         self.hass.services.async_register("media_player", "media_pause", async_media_pause)
         self.hass.services.async_register("media_player", "media_play", async_media_play)
         self.hass.services.async_register("media_player", "media_stop", async_media_stop)
+        self.hass.services.async_register("media_player", "clear_playlist", async_clear_playlist)
 
     def add_speaker(
         self,
@@ -501,6 +522,7 @@ class FakeSpeakerHub:
         app_id: str | None = None,
         track_duration: float = 3600.0,
         supports_enqueue: bool = False,
+        supports_clear_playlist: bool = False,
     ) -> FakeSpeaker:
         self._ensure_services()
         speaker = FakeSpeaker(
@@ -521,6 +543,7 @@ class FakeSpeakerHub:
             app_id=app_id,
             track_duration=track_duration,
             supports_enqueue=supports_enqueue,
+            supports_clear_playlist=supports_clear_playlist,
         )
         self.speakers[entity_id] = speaker
         speaker.write_state()
@@ -548,6 +571,7 @@ class FakeSpeakerHub:
         is_volume_muted: bool | None = False,
         supports_volume_step: bool = True,
         supports_enqueue: bool = False,
+        supports_clear_playlist: bool = False,
     ) -> FakeSpeaker:
         if DATA_COMPONENT not in self.hass.data:
             assert await async_setup_component(self.hass, "media_player", {})
@@ -572,6 +596,7 @@ class FakeSpeakerHub:
             is_volume_muted=is_volume_muted,
             supports_volume_step=supports_volume_step,
             supports_enqueue=supports_enqueue,
+            supports_clear_playlist=supports_clear_playlist,
         )
         entity = FakeSpeakerEntity(speaker)
         speaker._entity = entity

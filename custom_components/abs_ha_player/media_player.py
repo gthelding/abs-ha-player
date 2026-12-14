@@ -469,7 +469,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         )
         if self._get_active_session() is not None:
             await self._coordinator.async_close_session(
-                self._speaker_entity_id, write_progress=True
+                self._speaker_entity_id, write_progress=True, clear_playlist=True
             )
 
     async def async_media_seek(self, position: float) -> None:
