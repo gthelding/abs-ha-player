@@ -288,6 +288,7 @@ class FakeAbsServer:
         self.paginated_authors = False
         self.max_page_size: int | None = None
         self.status_overrides: dict[str, int] = {}
+        self.cover_content_types: dict[str, str] = {}
         self.users_by_key: dict[str, FakeAbsUser] = {}
         self.items_by_id: dict[str, FakeAbsItem] = {}
         self.open_sessions: dict[str, FakeAbsSession] = {}
@@ -440,14 +441,19 @@ class FakeAbsServer:
         if method == "GET" and path.startswith("/api/items/") and path.endswith("/cover"):
             parts = path.split("/")
             if len(parts) == 5:
-                item_id = parts[3]
-                if item_id in self.items_by_id:
+                item_id = urllib.parse.unquote(parts[3])
+                has_item = item_id in self.items_by_id or any(
+                    any(entry.id == item_id for entry in u.items)
+                    for u in self.users_by_key.values()
+                )
+                if has_item:
+                    content_type = self.cover_content_types.get(item_id, "image/jpeg")
                     return AiohttpClientMockResponse(
                         method,
                         url,
                         status=200,
                         response=f"COVER:{item_id}".encode(),
-                        headers={"Content-Type": "image/jpeg"},
+                        headers={"Content-Type": content_type},
                     )
             return AiohttpClientMockResponse(method, url, status=404, text="Not Found")
 

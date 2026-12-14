@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -138,6 +139,7 @@ class AbsRuntimeData:
     libraries: tuple[AbsLibrary, ...]
     bound_speakers: tuple[str, ...]
     coordinator: PlaybackCoordinator
+    cover_token: str = field(default_factory=lambda: secrets.token_hex(16))
 
 
 type AbsConfigEntry = ConfigEntry[AbsRuntimeData]

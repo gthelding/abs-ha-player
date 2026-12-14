@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant
 from . import get_loaded_entries
 from .api import AbsAuthError, AbsClientError
 from .const import DOMAIN, NAME
+from .http import build_browse_thumbnail_url, ensure_cover_proxy_view
 from .identifiers import build_identifier, parse_identifier
 from .models import (
     AbsAuthor,
@@ -92,6 +93,7 @@ def _sort_series_books(books: list[AbsLibraryItem], series_name: str) -> list[Ab
 
 
 async def async_get_media_source(hass: HomeAssistant) -> MediaSource:
+    ensure_cover_proxy_view(hass)
     return AbsMediaSource(hass)
 
 
@@ -173,7 +175,7 @@ class AbsMediaSource(MediaSource):
             can_play=True,
             can_expand=True,
             children_media_class=MediaClass.TRACK,
-            thumbnail=entry.runtime_data.client.cover_url(item.item_id),
+            thumbnail=build_browse_thumbnail_url(entry, item.item_id),
         )
 
     @staticmethod
@@ -193,7 +195,7 @@ class AbsMediaSource(MediaSource):
             title=title,
             can_play=True,
             can_expand=False,
-            thumbnail=entry.runtime_data.client.cover_url(item_id),
+            thumbnail=build_browse_thumbnail_url(entry, item_id),
         )
 
     @staticmethod
@@ -208,7 +210,7 @@ class AbsMediaSource(MediaSource):
             title=f"{chapter.title} ({_format_timestamp(chapter.start)})",
             can_play=True,
             can_expand=False,
-            thumbnail=entry.runtime_data.client.cover_url(item_id),
+            thumbnail=build_browse_thumbnail_url(entry, item_id),
         )
 
     @staticmethod
@@ -216,7 +218,7 @@ class AbsMediaSource(MediaSource):
         entry: AbsConfigEntry, library_id: str, series: AbsSeries
     ) -> BrowseMediaSource:
         thumbnail = (
-            entry.runtime_data.client.cover_url(series.books[0].item_id) if series.books else None
+            build_browse_thumbnail_url(entry, series.books[0].item_id) if series.books else None
         )
         return BrowseMediaSource(
             domain=DOMAIN,
@@ -256,7 +258,7 @@ class AbsMediaSource(MediaSource):
             can_play=False,
             can_expand=True,
             children_media_class=MediaClass.EPISODE,
-            thumbnail=entry.runtime_data.client.cover_url(show.item_id),
+            thumbnail=build_browse_thumbnail_url(entry, show.item_id),
         )
 
     def _build_listener_children(self, entry: AbsConfigEntry) -> list[BrowseMediaSource]:
@@ -552,7 +554,7 @@ class AbsMediaSource(MediaSource):
             can_expand=True,
             children=[self._build_book_node(entry, book) for book in books],
             children_media_class=MediaClass.ALBUM,
-            thumbnail=(client.cover_url(books[0].item_id) if books else None),
+            thumbnail=(build_browse_thumbnail_url(entry, books[0].item_id) if books else None),
         )
 
     async def _async_browse_author(
@@ -645,7 +647,7 @@ class AbsMediaSource(MediaSource):
                 self._build_chapter_node(entry, book.item_id, chapter) for chapter in book.chapters
             ],
             children_media_class=MediaClass.TRACK,
-            thumbnail=runtime.client.cover_url(book.item_id),
+            thumbnail=build_browse_thumbnail_url(entry, book.item_id),
         )
 
     async def _async_browse_podcast(self, entry: AbsConfigEntry, item_id: str) -> BrowseMediaSource:
@@ -673,7 +675,7 @@ class AbsMediaSource(MediaSource):
                 for episode in podcast.episodes
             ],
             children_media_class=MediaClass.EPISODE,
-            thumbnail=runtime.client.cover_url(podcast.item_id),
+            thumbnail=build_browse_thumbnail_url(entry, podcast.item_id),
         )
 
     async def async_browse_listener_root(

@@ -13,6 +13,7 @@ from .const import (
     CONF_SERVER_URL,
     DOMAIN,
 )
+from .http import ensure_cover_proxy_view
 from .models import AbsConfigEntry, AbsRuntimeData
 from .playback import get_playback_coordinator
 
@@ -50,6 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AbsConfigEntry) -> bool:
         entry.options.get(CONF_BOUND_SPEAKERS, entry.data.get(CONF_BOUND_SPEAKERS, ()))
     )
 
+    ensure_cover_proxy_view(hass)
     coordinator = get_playback_coordinator(hass)
     coordinator.register_entry(entry.entry_id)
     entry.runtime_data = AbsRuntimeData(

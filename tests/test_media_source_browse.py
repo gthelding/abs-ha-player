@@ -6,15 +6,19 @@ from homeassistant.components.media_player import BrowseError, MediaClass
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
+from custom_components.abs_ha_player.http import build_browse_thumbnail_url
 from tests.conftest import DEFAULT_SERVER_URL, GREG_API_KEY, SARAH_API_KEY
 from tests.fake_abs import (
     FakeAbsChapter,
     FakeAbsEpisode,
     FakeAbsItem,
+    FakeAbsLibrary,
     FakeAbsRouter,
     FakeAbsServer,
 )
+from tests.fake_speaker import FakeSpeakerHub
 
 DOMAIN = "abs_ha_player"
 
@@ -106,7 +110,7 @@ async def test_continue_listening_filters_disabled_libraries_and_ebooks(
     assert children[0].can_play is True
     assert children[0].can_expand is True
     assert children[0].media_class == MediaClass.ALBUM
-    assert children[0].thumbnail == f"{DEFAULT_SERVER_URL}/api/items/book-dune/cover"
+    assert children[0].thumbnail == build_browse_thumbnail_url(entry, "book-dune")
 
     options_flow = await hass.config_entries.options.async_init(entry.entry_id)
     await hass.config_entries.options.async_configure(
@@ -132,7 +136,7 @@ async def test_continue_listening_filters_disabled_libraries_and_ebooks(
     assert updated_children[1].can_play is True
     assert updated_children[1].can_expand is False
     assert updated_children[1].media_class == MediaClass.EPISODE
-    assert updated_children[1].thumbnail == f"{DEFAULT_SERVER_URL}/api/items/pod-accidental/cover"
+    assert updated_children[1].thumbnail == build_browse_thumbnail_url(entry, "pod-accidental")
 
 
 async def test_audiobook_library_categories_and_in_progress_filter(
@@ -196,7 +200,7 @@ async def test_audiobook_library_categories_and_in_progress_filter(
     books = in_progress_view.children or []
     assert [book.title for book in books] == ["Dune"]
     assert books[0].media_content_id == f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune"
-    assert books[0].thumbnail == f"{DEFAULT_SERVER_URL}/api/items/book-dune/cover"
+    assert books[0].thumbnail == build_browse_thumbnail_url(entry, "book-dune")
     assert books[0].can_play is True
     assert books[0].can_expand is True
 
@@ -277,7 +281,7 @@ async def test_series_navigation_sequence_order_and_book_chapters(
     assert series_nodes[0].media_content_id == (
         f"media-source://{DOMAIN}/series/{entry.entry_id}/lib-audiobooks/ser-expanse"
     )
-    assert series_nodes[0].thumbnail == f"{DEFAULT_SERVER_URL}/api/items/book-ex-1/cover"
+    assert series_nodes[0].thumbnail == build_browse_thumbnail_url(entry, "book-ex-1")
     assert series_nodes[0].can_play is False
     assert series_nodes[0].can_expand is True
 
@@ -294,7 +298,7 @@ async def test_series_navigation_sequence_order_and_book_chapters(
     assert book_view.title == "Leviathan Wakes"
     assert book_view.can_play is True
     assert book_view.can_expand is True
-    assert book_view.thumbnail == f"{DEFAULT_SERVER_URL}/api/items/book-ex-1/cover"
+    assert book_view.thumbnail == build_browse_thumbnail_url(entry, "book-ex-1")
 
     chapters = book_view.children or []
     assert [ch.title for ch in chapters] == [
@@ -309,7 +313,7 @@ async def test_series_navigation_sequence_order_and_book_chapters(
     ]
     assert all(ch.can_play and not ch.can_expand for ch in chapters)
     assert all(ch.media_class == MediaClass.TRACK for ch in chapters)
-    assert all(ch.thumbnail == f"{DEFAULT_SERVER_URL}/api/items/book-ex-1/cover" for ch in chapters)
+    assert all(ch.thumbnail == build_browse_thumbnail_url(entry, "book-ex-1") for ch in chapters)
 
 
 async def test_authors_navigation_supports_authors_and_paginated_results_shapes(
@@ -470,8 +474,8 @@ async def test_all_books_az_and_non_alpha_buckets_with_pagination(
 
     h_bucket = await media_source.async_browse_media(hass, buckets[2].media_content_id)
     assert [book.title for book in (h_bucket.children or [])] == ["The Hobbit"]
-    assert (h_bucket.children or [])[0].thumbnail == (
-        f"{DEFAULT_SERVER_URL}/api/items/book-hobbit/cover"
+    assert (h_bucket.children or [])[0].thumbnail == build_browse_thumbnail_url(
+        entry, "book-hobbit"
     )
 
     non_alpha_bucket = await media_source.async_browse_media(hass, buckets[3].media_content_id)
@@ -526,13 +530,13 @@ async def test_podcast_library_shows_and_episodes_newest_first(
     assert shows[1].media_class == MediaClass.PODCAST
     assert shows[1].can_play is False
     assert shows[1].can_expand is True
-    assert shows[1].thumbnail == f"{DEFAULT_SERVER_URL}/api/items/pod-cortex/cover"
+    assert shows[1].thumbnail == build_browse_thumbnail_url(entry, "pod-cortex")
 
     cortex_show = await media_source.async_browse_media(hass, shows[1].media_content_id)
     assert cortex_show.title == "Cortex"
     assert cortex_show.can_play is False
     assert cortex_show.can_expand is True
-    assert cortex_show.thumbnail == f"{DEFAULT_SERVER_URL}/api/items/pod-cortex/cover"
+    assert cortex_show.thumbnail == build_browse_thumbnail_url(entry, "pod-cortex")
 
     episodes = cortex_show.children or []
     assert [ep.title for ep in episodes] == [
@@ -547,9 +551,7 @@ async def test_podcast_library_shows_and_episodes_newest_first(
     ]
     assert all(ep.can_play and not ep.can_expand for ep in episodes)
     assert all(ep.media_class == MediaClass.EPISODE for ep in episodes)
-    assert all(
-        ep.thumbnail == f"{DEFAULT_SERVER_URL}/api/items/pod-cortex/cover" for ep in episodes
-    )
+    assert all(ep.thumbnail == build_browse_thumbnail_url(entry, "pod-cortex") for ep in episodes)
 
 
 async def test_multi_listener_browse_trees_and_continue_listening_stay_isolated(
@@ -781,3 +783,118 @@ async def test_series_fallback_preserves_sequence_order(
     ]
     assert len(item_requests) == 1
     assert item_requests[0].url.query.get("sort") == "sequence"
+
+
+async def test_browse_cover_proxy_serves_http_lan_covers_and_enforces_auth(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    hass_client_no_auth: ClientSessionGenerator,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    lan_server = FakeAbsServer("http://172.22.22.5:13378")
+    lan_user = lan_server.add_user(
+        user_id="usr-greg",
+        username="greg",
+        api_key=GREG_API_KEY,
+        libraries=[FakeAbsLibrary(id="lib-audiobooks", name="Audiobooks")],
+    )
+    lan_user.items = [
+        FakeAbsItem(
+            id="book-lan-cover",
+            library_id="lib-audiobooks",
+            title="Dungeon Crawler Carl",
+            author_name="Matt Dinniman",
+            duration=48000.0,
+            num_audio_files=1,
+            in_progress=True,
+        ),
+    ]
+    lan_server.cover_content_types["book-lan-cover"] = "image/webp; charset=utf-8"
+    fake_abs_router.register(lan_server)
+
+    hass.config.media_dirs = {}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="greg (172.22.22.5)",
+        unique_id="172.22.22.5:13378:usr-greg",
+        data={
+            "server_url": "http://172.22.22.5:13378",
+            "api_key": GREG_API_KEY,
+            "user_id": "usr-greg",
+            "username": "greg",
+        },
+        options={"enabled_libraries": ["lib-audiobooks"], "bound_speakers": []},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    continue_view = await media_source.async_browse_media(
+        hass, f"media-source://{DOMAIN}/continue/{entry.entry_id}"
+    )
+    book_node = (continue_view.children or [])[0]
+    assert book_node.thumbnail is not None
+    assert book_node.thumbnail.startswith(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/book-lan-cover?token="
+    )
+    assert "http://172.22.22.5:13378" not in book_node.thumbnail
+
+    authed_client = await hass_client()
+    unauthed_client = await hass_client_no_auth()
+
+    authed_resp = await authed_client.get(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/book-lan-cover"
+    )
+    assert authed_resp.status == 200
+    assert authed_resp.headers["Content-Type"] == "image/webp"
+    assert authed_resp.headers["Cache-Control"] == "private, max-age=3600"
+    assert await authed_resp.read() == b"COVER:book-lan-cover"
+
+    token_resp = await unauthed_client.get(book_node.thumbnail)
+    assert token_resp.status == 200
+    assert token_resp.headers["Content-Type"] == "image/webp"
+    assert await token_resp.read() == b"COVER:book-lan-cover"
+
+    missing_token_resp = await unauthed_client.get(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/book-lan-cover"
+    )
+    assert missing_token_resp.status == 403
+
+    bad_token_resp = await unauthed_client.get(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/book-lan-cover?token=wrong"
+    )
+    assert bad_token_resp.status == 403
+
+    bad_bearer_resp = await unauthed_client.get(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/book-lan-cover",
+        headers={"Authorization": "Bearer invalid-ha-token"},
+    )
+    assert bad_bearer_resp.status == 401
+
+    unknown_entry_unauthed = await unauthed_client.get(
+        "/api/abs_ha_player/cover/nonexistent-entry/book-lan-cover"
+    )
+    assert unknown_entry_unauthed.status == 403
+
+    unknown_entry_authed = await authed_client.get(
+        "/api/abs_ha_player/cover/nonexistent-entry/book-lan-cover"
+    )
+    assert unknown_entry_authed.status == 404
+
+    missing_item_resp = await authed_client.get(
+        f"/api/abs_ha_player/cover/{entry.entry_id}/does-not-exist"
+    )
+    assert missing_item_resp.status == 404
+
+    hub = FakeSpeakerHub(hass)
+    hub.add_speaker("media_player.study_show_8", friendly_name="Study Show 8")
+    resolved = await media_source.async_resolve_media(
+        hass, book_node.media_content_id, "media_player.study_show_8"
+    )
+    assert resolved.url.startswith("http://172.22.22.5:13378/public/session/")
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    unloaded_resp = await unauthed_client.get(book_node.thumbnail)
+    assert unloaded_resp.status == 403

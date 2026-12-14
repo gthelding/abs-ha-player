@@ -246,10 +246,49 @@ class AbsApiClient:
         return self._base_url
 
     def cover_url(self, item_id: str) -> str:
-        return f"{self._base_url}/api/items/{item_id}/cover"
+        encoded_item = urllib.parse.quote(item_id, safe="")
+        return f"{self._base_url}/api/items/{encoded_item}/cover"
 
     def stream_url(self, session_id: str, track_index: int) -> str:
         return f"{self._base_url}/public/session/{session_id}/track/{track_index}"
+
+    async def async_get_cover(self, item_id: str) -> tuple[bytes, str]:
+        if not item_id or "/" in item_id or "\\" in item_id or item_id in (".", ".."):
+            raise AbsNotFoundError("Invalid Audiobookshelf item id", status=404)
+        url = self.cover_url(item_id)
+        headers: dict[str, str] | None = (
+            {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+        )
+        try:
+            async with self._session.get(
+                url,
+                headers=headers,
+                timeout=DEFAULT_TIMEOUT,
+            ) as resp:
+                if resp.status in (401, 403):
+                    raise AbsAuthError(
+                        f"Audiobookshelf rejected credentials with HTTP {resp.status}",
+                        status=resp.status,
+                    )
+                if resp.status == 404:
+                    raise AbsNotFoundError(
+                        f"Audiobookshelf returned HTTP 404 for cover {item_id}",
+                        status=404,
+                    )
+                if resp.status >= 400:
+                    raise AbsClientError(
+                        f"Audiobookshelf returned HTTP {resp.status} for cover {item_id}",
+                        status=resp.status,
+                    )
+                body = await resp.read()
+                raw_content_type = resp.headers.get("Content-Type") or "image/jpeg"
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise AbsConnectionError(f"Unable to reach {self._base_url}: {err}") from err
+
+        content_type = raw_content_type.split(";", 1)[0].strip().lower()
+        if "/" not in content_type:
+            content_type = "image/jpeg"
+        return body, content_type
 
     async def _request(
         self,
