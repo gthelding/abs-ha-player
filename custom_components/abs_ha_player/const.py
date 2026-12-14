@@ -5,7 +5,7 @@ from yarl import URL
 
 DOMAIN = "abs_ha_player"
 NAME = "ABS HA Player"
-CLIENT_VERSION = "0.1.0"
+CLIENT_VERSION = "0.1.9"
 DATA_COORDINATOR = "coordinator"
 
 CONF_SERVER_URL = "server_url"
