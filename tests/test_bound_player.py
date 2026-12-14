@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
@@ -29,6 +30,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.abs_ha_player.const import (
@@ -1643,3 +1645,407 @@ async def test_bound_player_readopts_still_playing_stream_across_entry_reload(
     assert readopted_state.attributes[ATTR_MEDIA_ARTIST] == "Frank Herbert"
     assert readopted_state.attributes[ATTR_MEDIA_POSITION] == pytest.approx(450.0)
     assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(450.0)
+
+
+async def test_music_assistant_startup_seek_mutes_until_seek_completes_ignoring_optimistic_position(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    book = server.items_by_id["book-dune"]
+    book.in_progress = True
+    book.duration = 54745.0
+    book.tracks = [FakeAbsTrack(index=1, start_offset=0.0, duration=54745.0, mime_type="audio/mp4")]
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=2091.0,
+        duration=54745.0,
+        last_update=1700000100000,
+    )
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        idle_on_pause=True,
+        supports_enqueue=True,
+        supports_clear_playlist=True,
+        track_duration=54745.0,
+    )
+
+    seek_started = asyncio.Event()
+    release_seek = asyncio.Event()
+    muted_during_play_media = False
+
+    original_play_media = speaker.handle_play_media
+
+    async def _recording_play_media(
+        media_content_id: str,
+        media_content_type: str,
+        *,
+        enqueue: Any = None,
+    ) -> None:
+        nonlocal muted_during_play_media
+        muted_during_play_media = bool(speaker.is_volume_muted)
+        await original_play_media(media_content_id, media_content_type, enqueue=enqueue)
+
+    speaker.handle_play_media = _recording_play_media  # type: ignore[method-assign]
+
+    async def _slow_ma_seek_with_optimistic_position_and_zero_reset(position: float) -> None:
+        speaker.service_log.append(("media_seek", position, speaker.state))
+        speaker.seek_calls.append(position)
+        speaker.media_position = position
+        speaker.media_position_updated_at = dt_util.utcnow()
+        speaker.write_state()
+        seek_started.set()
+        await release_seek.wait()
+        speaker.complete_seek(1.0)
+
+    assert speaker._entity is not None
+    speaker._entity.async_media_seek = (  # type: ignore[method-assign]
+        _slow_ma_seek_with_optimistic_position_and_zero_reset
+    )
+
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await seek_started.wait()
+    await asyncio.sleep(0)
+
+    assert muted_during_play_media is True
+    assert speaker.is_volume_muted is True
+    assert hass.states.get(bound_id).attributes[ATTR_MEDIA_VOLUME_MUTED] is False
+
+    freezer.tick(timedelta(seconds=5))
+    release_seek.set()
+    await hass.async_block_till_done()
+
+    assert speaker.is_volume_muted is False
+    bound_state = hass.states.get(bound_id)
+    assert bound_state is not None
+    assert bound_state.state == MediaPlayerState.PLAYING
+    assert bound_state.attributes[ATTR_MEDIA_POSITION] == pytest.approx(2092.0)
+
+
+async def test_music_assistant_startup_seek_preserves_preexisting_or_explicit_user_mute(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    book = server.items_by_id["book-dune"]
+    book.in_progress = True
+    book.duration = 54745.0
+    book.tracks = [FakeAbsTrack(index=1, start_offset=0.0, duration=54745.0, mime_type="audio/mp4")]
+    server.set_progress(GREG_API_KEY, "book-dune", current_time=600.0, duration=54745.0)
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    pre_muted = await hub.async_add_speaker(
+        "media_player.bedroom_show",
+        friendly_name="Bedroom Show",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        is_volume_muted=True,
+        track_duration=54745.0,
+    )
+    user_muted = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        is_volume_muted=False,
+        track_duration=54745.0,
+    )
+
+    seek_started = asyncio.Event()
+    release_seek = asyncio.Event()
+
+    async def _slow_seek(position: float) -> None:
+        user_muted.seek_calls.append(position)
+        seek_started.set()
+        await release_seek.wait()
+        user_muted.complete_seek(position)
+
+    assert user_muted._entity is not None
+    user_muted._entity.async_media_seek = _slow_seek  # type: ignore[method-assign]
+
+    entry = await _setup_entry(hass, bound_speakers=[pre_muted.entity_id, user_muted.entity_id])
+    await hass.async_block_till_done()
+    bound_ids = {
+        hass.states.get(eid).attributes["friendly_name"]: eid
+        for eid in _bound_player_entity_ids(hass, entry.entry_id)
+    }
+    pre_muted_bound = bound_ids["Bedroom Show (ABS - greg)"]
+    user_muted_bound = bound_ids["Study Show 8 (ABS - greg)"]
+
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": pre_muted_bound},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert pre_muted.is_volume_muted is True
+    assert pre_muted.volume_mute_calls == []
+
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": user_muted_bound},
+        blocking=True,
+    )
+    await seek_started.wait()
+    await hass.services.async_call(
+        "media_player",
+        "volume_mute",
+        {"entity_id": user_muted_bound, ATTR_MEDIA_VOLUME_MUTED: True},
+        blocking=True,
+    )
+    release_seek.set()
+    await hass.async_block_till_done()
+
+    assert user_muted.is_volume_muted is True
+    assert hass.states.get(user_muted_bound).attributes[ATTR_MEDIA_VOLUME_MUTED] is True
+
+
+async def test_music_assistant_pause_during_inflight_seek_preserves_resume_without_read_only(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.items_by_id["book-dune"].in_progress = True
+    server.set_progress(
+        GREG_API_KEY,
+        "book-dune",
+        current_time=2091.0,
+        duration=54745.0,
+        last_update=1700000100000,
+    )
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        idle_on_pause=True,
+        supports_enqueue=True,
+        supports_clear_playlist=True,
+        track_duration=54745.0,
+    )
+
+    seek_started = asyncio.Event()
+    release_seek = asyncio.Event()
+
+    async def _slow_ma_seek(position: float) -> None:
+        speaker.service_log.append(("media_seek", position, speaker.state))
+        speaker.seek_calls.append(position)
+        speaker.media_position = position
+        speaker.media_position_updated_at = dt_util.utcnow()
+        speaker.write_state()
+        seek_started.set()
+        await release_seek.wait()
+        if speaker.media_content_id is None or speaker.state == MediaPlayerState.IDLE:
+            raise HomeAssistantError("The requested media item could not be found.")
+        speaker.complete_seek(position)
+
+    assert speaker._entity is not None
+    speaker._entity.async_media_seek = _slow_ma_seek  # type: ignore[method-assign]
+
+    def _ma_play_requires_queue() -> None:
+        speaker.service_log.append(("media_play", None, speaker.state))
+        speaker.play_calls += 1
+        if speaker.media_content_id is None:
+            raise HomeAssistantError("The queue is empty.")
+        speaker.direct_unpause()
+
+    speaker.handle_play = _ma_play_requires_queue  # type: ignore[method-assign]
+
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await seek_started.wait()
+    await asyncio.sleep(0)
+
+    freezer.tick(timedelta(seconds=12))
+    await hass.services.async_call(
+        "media_player",
+        "media_pause",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await asyncio.sleep(0)
+
+    assert speaker.clear_playlist_calls == 0
+    release_seek.set()
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    session = coordinator.get_session_for_speaker(speaker.entity_id)
+    assert session is not None
+    assert session.read_only is False
+    assert speaker.is_volume_muted is False
+    assert speaker.clear_playlist_calls == 1
+    assert server.sync_calls == []
+    assert hass.states.get(bound_id).state == MediaPlayerState.PAUSED
+    assert hass.states.get(bound_id).attributes[ATTR_MEDIA_POSITION] == pytest.approx(2091.0)
+
+    async def _fast_seek(position: float) -> None:
+        speaker.handle_seek(position)
+
+    speaker._entity.async_media_seek = _fast_seek  # type: ignore[method-assign]
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    assert speaker.is_volume_muted is False
+    resumed_state = hass.states.get(bound_id)
+    assert resumed_state is not None
+    assert resumed_state.state == MediaPlayerState.PLAYING
+    assert resumed_state.attributes[ATTR_MEDIA_POSITION] == pytest.approx(2091.0)
+
+
+async def test_read_only_bound_player_resume_after_idle_on_pause_reloads_track(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.set_progress(GREG_API_KEY, "book-dune", current_time=300.0, duration=3600.0)
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        unseekable=True,
+        idle_on_pause=True,
+        supports_enqueue=True,
+        supports_clear_playlist=True,
+    )
+
+    def _ma_play_requires_queue() -> None:
+        speaker.service_log.append(("media_play", None, speaker.state))
+        speaker.play_calls += 1
+        if speaker.media_content_id is None:
+            raise HomeAssistantError("The queue is empty.")
+        speaker.direct_unpause()
+
+    speaker.handle_play = _ma_play_requires_queue  # type: ignore[method-assign]
+
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "play_media",
+        {
+            "entity_id": bound_id,
+            ATTR_MEDIA_CONTENT_ID: f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            ATTR_MEDIA_CONTENT_TYPE: "album",
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "media_player",
+        "media_pause",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert speaker.media_content_id is None
+
+    play_media_count_before = len(speaker.play_media_calls)
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    assert len(speaker.play_media_calls) == play_media_count_before + 1
+    assert hass.states.get(bound_id).state == MediaPlayerState.PLAYING
+
+
+async def test_failed_seek_that_leaves_speaker_idle_closes_session_instead_of_leaking_read_only(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.items_by_id["book-dune"].in_progress = True
+    server.set_progress(GREG_API_KEY, "book-dune", current_time=2091.0, duration=54745.0)
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+        content_id_prefix="builtin://track/",
+        app_id="music_assistant",
+        supports_enqueue=True,
+        supports_clear_playlist=True,
+        track_duration=54745.0,
+    )
+
+    async def _timeout_and_drop_idle(position: float) -> None:
+        speaker.seek_calls.append(position)
+        speaker.stop(target_state=MediaPlayerState.IDLE)
+        await asyncio.sleep(0)
+        raise HomeAssistantError("Timeout waiting for audio data")
+
+    assert speaker._entity is not None
+    speaker._entity.async_media_seek = _timeout_and_drop_idle  # type: ignore[method-assign]
+
+    entry = await _setup_entry(hass, bound_speakers=[speaker.entity_id])
+    await hass.async_block_till_done()
+    bound_id = _bound_player_entity_ids(hass, entry.entry_id)[0]
+
+    await hass.services.async_call(
+        "media_player",
+        "media_play",
+        {"entity_id": bound_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    coordinator = get_playback_coordinator(hass)
+    assert coordinator.get_session_for_speaker(speaker.entity_id) is None
+    assert speaker.is_volume_muted is False
+    assert server.open_sessions == {}
+    assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(2091.0)
+    assert hass.states.get(bound_id).state == MediaPlayerState.IDLE

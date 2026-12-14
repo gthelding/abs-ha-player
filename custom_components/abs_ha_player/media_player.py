@@ -447,8 +447,12 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             if isinstance(raw_volume, int | float) and not isinstance(raw_volume, bool)
             else None
         )
-        raw_muted = speaker_state.attributes.get(ATTR_MEDIA_VOLUME_MUTED)
-        self._attr_is_volume_muted = bool(raw_muted) if isinstance(raw_muted, bool) else None
+        session = self._get_active_session()
+        if session is not None and session.startup_mute_active:
+            self._attr_is_volume_muted = False
+        else:
+            raw_muted = speaker_state.attributes.get(ATTR_MEDIA_VOLUME_MUTED)
+            self._attr_is_volume_muted = bool(raw_muted) if isinstance(raw_muted, bool) else None
 
         speaker_features = MediaPlayerEntityFeature(
             int(speaker_state.attributes.get(ATTR_SUPPORTED_FEATURES, 0) or 0)
@@ -538,6 +542,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
         )
 
     async def async_mute_volume(self, mute: bool) -> None:
+        self._coordinator.clear_startup_mute(self._speaker_entity_id)
         await self.hass.services.async_call(
             "media_player",
             SERVICE_VOLUME_MUTE,

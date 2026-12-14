@@ -496,12 +496,18 @@ class FakeSpeakerHub:
             for speaker in _targets(call):
                 speaker.handle_clear_playlist()
 
+        async def async_volume_mute(call: ServiceCall) -> None:
+            mute = bool(call.data[ATTR_MEDIA_VOLUME_MUTED])
+            for speaker in _targets(call):
+                speaker.handle_volume_mute(mute)
+
         self.hass.services.async_register("media_player", "play_media", async_play_media)
         self.hass.services.async_register("media_player", "media_seek", async_media_seek)
         self.hass.services.async_register("media_player", "media_pause", async_media_pause)
         self.hass.services.async_register("media_player", "media_play", async_media_play)
         self.hass.services.async_register("media_player", "media_stop", async_media_stop)
         self.hass.services.async_register("media_player", "clear_playlist", async_clear_playlist)
+        self.hass.services.async_register("media_player", "volume_mute", async_volume_mute)
 
     def add_speaker(
         self,
