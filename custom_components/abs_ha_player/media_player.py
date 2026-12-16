@@ -21,6 +21,7 @@ from homeassistant.const import (
     SERVICE_VOLUME_MUTE,
     SERVICE_VOLUME_SET,
     SERVICE_VOLUME_UP,
+    STATE_UNAVAILABLE,
     Platform,
 )
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
@@ -137,6 +138,9 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             else speaker_entity_id
         )
         self._attr_name = f"{speaker_name} (ABS - {entry.runtime_data.username})"
+        self._attr_available = (
+            speaker_state is not None and speaker_state.state != STATE_UNAVAILABLE
+        )
         self._attr_state = MediaPlayerState.IDLE
         self._attr_supported_features = CORE_BOUND_PLAYER_FEATURES
         self._idle_preview: AbsLibraryItem | None = None
@@ -199,6 +203,7 @@ class AbsBoundPlayerEntity(MediaPlayerEntity):
             if speaker_state is not None
             else self.hass.states.get(self._speaker_entity_id)
         )
+        self._attr_available = state is not None and state.state != STATE_UNAVAILABLE
         self._sync_volume_and_features(state)
 
         session = self._get_active_session()

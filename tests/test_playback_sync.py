@@ -7,6 +7,7 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import media_source
 from homeassistant.components.media_source.error import Unresolvable
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
@@ -166,6 +167,29 @@ async def test_resolve_rejects_talkback_and_missing_speakers(
             hass,
             f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
             "media_player.nonexistent",
+        )
+
+    assert not server.open_sessions
+
+
+async def test_resolve_rejects_unavailable_speaker(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_sample_media(fake_abs_router)
+    server = fake_abs_router.default_server
+    entry = await _setup_listener_and_media_source(hass)
+
+    hub = FakeSpeakerHub(hass)
+    speaker = hub.add_speaker("media_player.study_show_8", friendly_name="Study Show 8")
+    speaker.state = STATE_UNAVAILABLE
+    speaker.write_state()
+
+    with pytest.raises(Unresolvable, match="unavailable"):
+        await media_source.async_resolve_media(
+            hass,
+            f"media-source://{DOMAIN}/item/{entry.entry_id}/book-dune",
+            speaker.entity_id,
         )
 
     assert not server.open_sessions

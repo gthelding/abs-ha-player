@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from homeassistant.components.media_player import MediaPlayerEntityFeature
-from homeassistant.const import ATTR_FRIENDLY_NAME, ATTR_SUPPORTED_FEATURES
+from homeassistant.const import ATTR_FRIENDLY_NAME, ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -25,6 +25,8 @@ def validate_speaker(hass: HomeAssistant, entity_id: str | None) -> None:
     state = hass.states.get(entity_id)
     if state is None:
         raise SpeakerValidationError(f"Speaker not found: {entity_id}")
+    if state.state == STATE_UNAVAILABLE:
+        raise SpeakerValidationError(f"Speaker is unavailable: {entity_id}")
     features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0) or 0)
     missing: list[str] = []
     if not (features & int(MediaPlayerEntityFeature.PLAY_MEDIA)):

@@ -24,7 +24,7 @@ from homeassistant.components.media_player import (
     BrowseError,
     MediaPlayerState,
 )
-from homeassistant.const import ATTR_ENTITY_PICTURE
+from homeassistant.const import ATTR_ENTITY_PICTURE, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
@@ -2049,3 +2049,46 @@ async def test_failed_seek_that_leaves_speaker_idle_closes_session_instead_of_le
     assert server.open_sessions == {}
     assert server.get_progress(GREG_API_KEY, "book-dune")["currentTime"] == pytest.approx(2091.0)
     assert hass.states.get(bound_id).state == MediaPlayerState.IDLE
+
+
+async def test_bound_player_tracks_speaker_availability(
+    hass: HomeAssistant,
+    fake_abs_router: FakeAbsRouter,
+) -> None:
+    _seed_library_items(fake_abs_router)
+    server = fake_abs_router.default_server
+    server.items_by_id["book-dune"].in_progress = True
+    assert await async_setup_component(hass, "media_source", {})
+
+    hub = FakeSpeakerHub(hass)
+    speaker = await hub.async_add_speaker(
+        "media_player.study_show_8",
+        friendly_name="Study Show 8",
+    )
+
+    entry = await _setup_entry(
+        hass,
+        bound_speakers=[speaker.entity_id, "media_player.missing_speaker"],
+    )
+    await hass.async_block_till_done()
+
+    bound_by_name = {
+        hass.states.get(eid).attributes["friendly_name"]: eid
+        for eid in _bound_player_entity_ids(hass, entry.entry_id)
+    }
+    study_bound_id = bound_by_name["Study Show 8 (ABS - greg)"]
+    missing_bound_id = bound_by_name["media_player.missing_speaker (ABS - greg)"]
+
+    assert hass.states.get(study_bound_id).state == MediaPlayerState.IDLE
+    assert hass.states.get(missing_bound_id).state == STATE_UNAVAILABLE
+
+    assert speaker._entity is not None
+    speaker._entity._attr_available = False
+    speaker._entity.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert hass.states.get(study_bound_id).state == STATE_UNAVAILABLE
+
+    speaker._entity._attr_available = True
+    speaker._entity.async_write_ha_state()
+    await hass.async_block_till_done()
+    assert hass.states.get(study_bound_id).state == MediaPlayerState.IDLE
